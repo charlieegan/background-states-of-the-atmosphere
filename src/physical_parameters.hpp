@@ -13,11 +13,15 @@ struct physical_parameters : public std::enable_shared_from_this<physical_parame
   
   double ikappa; //!< 1 / kappa (for more efficient internal usage)
 
-  physical_parameters(double a = 6371000.,
-                      double Omega = 7.2921e-05,
-                      double p00 = 101325.,
+  // Defaults match the earlier pipeline steps (enm interpolation/integrals, IDL): a = 6371299 m,
+  // Omega = 7.292e-5 rad/s, p00 = 1e5 Pa, kappa = 2/7, cp = rdgas/kappa = 287/(2/7) J/kgK.
+  // In Python these are normally set from the physical_params dictionary
+  // (atmosphere_bgs.physical_params.make_pp).
+  physical_parameters(double a = 6371299.,
+                      double Omega = 7.292e-05,
+                      double p00 = 1.e5,
                       double kappa = 2. / 7.,
-                      double cp = 1003.5) :
+                      double cp = 287. * 7. / 2.) :
     a(a), Omega(Omega), p00(p00), kappa(kappa), cp(cp),
     ikappa(1. / kappa) {}
 
@@ -110,8 +114,8 @@ struct physical_parameters : public std::enable_shared_from_this<physical_parame
   static void bind(py::module_ &m) {
     py::class_<physical_parameters, std::shared_ptr<physical_parameters>>(m, "PhysicalParameters")
       .def(py::init<double, double, double, double, double>(),
-           py::arg("a") = 6371000., py::arg("Omega") = 7.2921e-05,
-           py::arg("p00") = 101325., py::arg("kappa") = 2. / 7., py::arg("cp") = 1003.5)
+           py::arg("a") = 6371299., py::arg("Omega") = 7.292e-05,
+           py::arg("p00") = 1.e5, py::arg("kappa") = 2. / 7., py::arg("cp") = 287. * 7. / 2.)
       .def(py::pickle(&physical_parameters::pickle, &physical_parameters::unpickle))
       .def("__repr__", &physical_parameters::repr)
       .def("itf", &physical_parameters::itf<double>, py::arg("zeta"))
@@ -119,7 +123,10 @@ struct physical_parameters : public std::enable_shared_from_this<physical_parame
       .def_readwrite("a", &physical_parameters::a)
       .def_readwrite("Omega", &physical_parameters::Omega)
       .def_readwrite("p00", &physical_parameters::p00)
-      .def_readwrite("kappa", &physical_parameters::kappa)
+      // kappa via a property so that the cached 1/kappa (ikappa) is updated as well
+      .def_property("kappa",
+                    [](const physical_parameters &s) { return s.kappa; },
+                    [](physical_parameters &s, double kappa) { s.kappa = kappa; s.ikappa = 1. / kappa; })
       .def_readwrite("cp", &physical_parameters::cp);
   }
 };

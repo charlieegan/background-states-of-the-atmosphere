@@ -1,9 +1,11 @@
 import numpy as np
 import _atmosphere_bgs
+from atmosphere_bgs import physical_params
 import matplotlib.pyplot as plt
 from scipy.sparse import coo_array, dia_array
 from scipy.sparse.linalg import spsolve
 import time
+import warnings
 
 class OTSolver:
     def __init__(self, input_data, ot_tol=1e-4, boundary_res=10000, initial_weights=None):
@@ -18,9 +20,14 @@ class OTSolver:
         # assign point masses and locations to solver
         self.y = input_data.y
         self.tmn = input_data.tmn
-        
+        # seeds representing the mass above the data (fictitious cells); None if not provided
+        self.is_top = getattr(input_data, 'is_top', None)
+
         # assign physical and simulation parameters to solver
         self.pp = input_data.pp
+        self.physical_params = getattr(input_data, 'physical_params', None)
+        if self.physical_params is None:
+            self.physical_params = physical_params.from_pp(self.pp)
         self.sp = _atmosphere_bgs.SimulationParameters(area_tolerance=.2*ot_tol, 
                                                       line_tolerance=1e-4,
                                                       min_line_resolution=3,
@@ -72,7 +79,15 @@ class OTSolver:
         # Initialise weights psi as a matrix with rows corresponding to Z-levels
         # and columns corresponding to Theta-level
         psi = np.zeros(zam_grid.shape)
-        
+
+        # A column can have empty rows between seeds (e.g. a seed above the data placed on a
+        # theta level whose own data ends further poleward). Step the recursion down each column
+        # across such gaps using the row's typical Z (Z is roughly constant along rows); only
+        # the values at actual seeds are used. Columns without gaps are unaffected.
+        with np.errstate(invalid='ignore'):
+            zam_row = np.nanmean(np.where(idx, np.nan, zam_grid), axis=1)
+        zam_eff = np.where(idx, zam_row[:,None], zam_grid)
+
         for k in np.arange(K):
             if k>0:
                 p = self.sp.pmin + (mass_th[k-1]/total_mass)*(self.pp.p00-self.sp.pmin)
@@ -81,14 +96,16 @@ class OTSolver:
                 psi_ext = psi[0,k] - self.c_KE(self.sp.smax,zam_grid[0,k]) - self.pp.cp*th_grid[0,k]*top_scale**self.pp.kappa
             for j in np.arange(J-1):
                 s = self.sp.smax - (mass_zam[j]/total_mass)*(self.sp.smax - self.sp.smin)
-                psi[j+1,k] = psi[j,k] + self.c_KE(s,zam_grid[j+1,k]) - self.c_KE(s,zam_grid[j,k])
+                psi[j+1,k] = psi[j,k] + self.c_KE(s,zam_eff[j+1,k]) - self.c_KE(s,zam_eff[j,k])
                 if k==K-1 and ~np.isnan(zam_grid[j+1,k]) and ~np.isnan(psi[j+1,k]):
                     psi_ext = np.max([psi_ext, psi[j+1,k] - self.c_KE(s,zam_grid[j+1,k]) - self.pp.cp*th_grid[0,k]*top_scale**self.pp.kappa])
         
         # filter out weights for points with no mass or zonal angular momentum
         idx = ~np.isnan(zam_grid)
         psi = psi[idx]
-        psi = psi + .5*np.random.uniform(-1,1,len(psi))*np.max(psi - np.min(psi))*initial_weights_perturbation
+        # fixed seed, so that a given input always gives the same solve
+        rng = np.random.default_rng(0)
+        psi = psi + .5*rng.uniform(-1,1,len(psi))*np.max(psi - np.min(psi))*initial_weights_perturbation
         psi = np.append(psi,psi_ext)
         
         return psi
@@ -169,12 +186,49 @@ class OTSolver:
         
         return phi
 
+    def _fix_empty_cells_sequentially(self, ld, LD, max_fixes=None):
+        '''Reset the duals of empty Laguerre cells one at a time, so that all become non-empty.
+
+        LaguerreDiagram.touching_dual(randomize=False) gives, for every empty cell i (and for the
+        lower-boundary dual, index n, if the boundary does not touch the diagram), the midpoint
+        between the dual at which its plane just touches the current polytope and the dual at
+        which it would completely cut off the first existing face. Changing a single dual to a
+        value strictly inside that interval makes that cell non-empty and removes no existing
+        face. Taking one cell at a time (the boundary dual first, then by index) and rebuilding
+        the diagram before computing the next one therefore leaves every cell non-empty, unlike
+        changing all of them at once from the same diagram, where the changes interact.
+
+        Returns the new diagram and the number of duals changed.
+        '''
+        n = self.n
+        if max_fixes is None:
+            max_fixes = n + 1
+        psi = np.array(ld.duals)
+        n_fixed = 0
+        while True:
+            psi_t = np.array(ld.touching_dual(randomize=False))
+            self.timer += ld.time
+            self.timer += ld.hs.time
+            changed = np.where(psi_t != psi)[0]
+            if len(changed) == 0:
+                break
+            if n_fixed >= max_fixes:
+                raise RuntimeError(f'could not make all Laguerre cells non-empty in {max_fixes} '
+                                   f'sequential resets ({len(changed)} still empty)')
+            i = n if n in changed else changed[0]
+            psi[i] = psi_t[i]
+            ld = LD(ld, psi.astype(psi_t.dtype), False)
+            n_fixed += 1
+        return ld, n_fixed
+
     def get_bgs(self,
                 use_long_double=False, verbose=False,
                 max_its=1000, descent_accept_thresh=0.01,
                 min_area=1e-12, max_lost_areas=None,
                 lr_up=2.0, lr_down=0.5, lr_max=1.0, lr_min=1e-20, lr_init=1e-5,
-                initial_weights_perturbation=1e-14, top_scale=1.2):
+                initial_weights_perturbation=1e-14, top_scale=1.2,
+                long_double_fallback=True, fallback_lr=1e-10, fallback_max_err=100., fallback_patience=30,
+                empty_cell_fix='sequential'):
         """
         run the modified damped Newton solver
         
@@ -190,8 +244,75 @@ class OTSolver:
         lr_max : float <= 1.0 -- upper bound for the learning rate (default 1.0)
         lr_min : float > 0 -- lower bound for the learning rate, when it falls below this, the solver is terminated (default 1e-20)
         lr_init : 0 < float <= 1 -- initial learning rate (default 1e-5)
+        long_double_fallback : bool -- if the solve gets stuck in double precision -- no step of size
+            fallback_lr or more reduces the error, the maximum relative area error does not improve
+            for fallback_patience iterations, or max_its is reached -- restart it in long double
+            (default True). The restart starts from the duals of the first double precision
+            iteration whose maximum relative area error was below fallback_max_err (from scratch
+            if there was none): continuing in long double from where double precision got stuck
+            does not converge, but restarting from such an earlier point does, much faster than a
+            long double solve from scratch. If that restart fails (error or no convergence), the
+            solve is restarted in long double from scratch. The double precision iteration the
+            successful restart starts from is recorded in runstats['long_double_from_it'] (None if
+            there was no restart, 0 if the restart is from scratch or the whole solve was in long
+            double).
+        fallback_lr : float -- step size below which a double precision solve counts as stuck
+            (default 1e-10)
+        fallback_max_err : float -- maximum relative area error below which the double precision
+            duals are saved as the starting point of a long double restart (default 100)
+        fallback_patience : int -- number of iterations without improvement in the maximum
+            relative area error after which a double precision solve counts as stuck (default 30)
+
+        empty_cell_fix : 'sequential' or 'random' -- how duals of empty Laguerre cells are reset
+            (initially, and whenever cells are lost during the iteration). 'sequential' (default):
+            one empty cell at a time, each placed at the midpoint between the dual at which it
+            just touches the current diagram and the dual at which it would remove the first
+            existing cell, with the diagram rebuilt before the next one. Every reset cell then
+            becomes non-empty and no existing cell is lost, and the solve is deterministic.
+            'random': all empty cells at once, each at a random point in the middle half of its
+            own interval (LaguerreDiagram.touching_dual(randomize=True); not reproducible).
+
+        A solve that reaches max_its without converging (in long double, or with the fallback
+        switched off) emits a RuntimeWarning.
         """
-        
+
+        solver_args = dict(verbose=verbose, max_its=max_its, descent_accept_thresh=descent_accept_thresh,
+                           min_area=min_area, max_lost_areas=max_lost_areas, lr_up=lr_up, lr_down=lr_down,
+                           lr_max=lr_max, lr_min=lr_min, lr_init=lr_init,
+                           initial_weights_perturbation=initial_weights_perturbation, top_scale=top_scale,
+                           empty_cell_fix=empty_cell_fix)
+        checkpoint_psi, checkpoint_it = None, 0 # restart point for a long double fallback
+        best_max_err, it_best = np.inf, 0       # for detecting a stalled double precision solve
+
+        def restart_in_long_double(reason, it):
+            '''Restart the solve in long double from the saved restart point; if that fails
+            (error or no convergence), restart in long double from scratch.'''
+            initial_weights = self.initial_weights
+            starts = ([('it ' + str(checkpoint_it), checkpoint_psi, checkpoint_it)] if checkpoint_psi is not None else [])
+            starts.append(('scratch', initial_weights, 0))
+            for k, (label, weights, from_it) in enumerate(starts):
+                if verbose:
+                    print(f'{reason} at it {it}: restarting in long double from {label}', flush=True)
+                self.initial_weights = weights
+                try:
+                    ld_ld, psis_ld = self.get_bgs(use_long_double=True, long_double_fallback=False, **solver_args)
+                    failure = None if self.runstats.get("converged") else 'did not converge'
+                except RuntimeError as e:
+                    if k == len(starts) - 1:
+                        raise
+                    failure = str(e)
+                finally:
+                    self.initial_weights = initial_weights
+                if failure is not None and k < len(starts) - 1:
+                    if verbose:
+                        print(f'long double restart from {label} failed ({failure})', flush=True)
+                    continue
+                # runstats now describe the long double restart; record where it started from
+                self.runstats["long_double_from_it"] = from_it
+                self.runstats["double_its"] = it
+                self.runstats["fallback_reason"] = reason
+                return ld_ld, psis_ld
+
         err_goal = self.ot_tol/2
         it_below_tol = np.zeros(self.y.shape[0]) # to record iteration at which each cell's relative error first falls below the tolerance
         
@@ -222,7 +343,11 @@ class OTSolver:
         else:
             LD = _atmosphere_bgs.LaguerreDiagram_float64
 
-        self.runstats = {"na" : [],  "lr" : [], "maxerr" : [], "l2err" : [], "meanerr" : [], "good" : [], "bad" : [], "tries" : []}
+        self.runstats = {"na" : [],  "lr" : [], "maxerr" : [], "l2err" : [], "meanerr" : [], "good" : [], "bad" : [], "tries" : [],
+                         "long_double_from_it" : 0 if use_long_double else None, "converged" : None,
+                         "empty_cells_fixed" : []}
+        if empty_cell_fix not in ('sequential', 'random'):
+            raise ValueError(f"empty_cell_fix must be 'sequential' or 'random', not {empty_cell_fix!r}")
         self.timer = _atmosphere_bgs.Timer([])
 
         if verbose:
@@ -237,9 +362,16 @@ class OTSolver:
         if verbose:
             print(f'try to fix {np.sum(ld.areas < min_area)} bad areas', flush=True)
             
-        psi = ld.touching_dual(randomize=True)
-        self.timer += ld.time
-        self.timer += ld.hs.time
+        if empty_cell_fix == 'sequential':
+            ld, n_fixed = self._fix_empty_cells_sequentially(ld, LD)
+            psi = np.array(ld.duals)
+            self.runstats["empty_cells_fixed"].append(n_fixed)
+            if verbose:
+                print(f'fixed {n_fixed} empty cell(s) sequentially', flush=True)
+        else:
+            psi = ld.touching_dual(randomize=True)
+            self.timer += ld.time
+            self.timer += ld.hs.time
         
         psi -= np.mean(psi)
         
@@ -269,7 +401,12 @@ class OTSolver:
             cnt_lost_areas_prev = self.n
             lr = np.minimum(lr_max, lr_up * lr)
             cnt_tries = 0
+            stuck_in_double = False
             while lr > lr_min:
+                if long_double_fallback and not use_long_double and lr < fallback_lr:
+                    # no step of a reasonable size reduces the error: double precision is exhausted
+                    stuck_in_double = True
+                    break
                 cnt_tries += 1
                 # calculate step given step size lr
                 psi2 = psi + lr * np.concatenate([d, [0]])
@@ -346,15 +483,23 @@ class OTSolver:
                 if verbose:
                     print(f"try to fix {np.sum(~good_areas_prev)} bad area(s)", flush=True)
                     
-                psi = ld.touching_dual(randomize=True)
-                self.timer += ld.time
-                self.timer += ld.hs.time
-                ld = LD(ld, psi, False)
+                if empty_cell_fix == 'sequential':
+                    ld, n_fixed = self._fix_empty_cells_sequentially(ld, LD)
+                    psi = np.array(ld.duals)
+                    self.runstats["empty_cells_fixed"].append(n_fixed)
+                else:
+                    psi = ld.touching_dual(randomize=True)
+                    self.timer += ld.time
+                    self.timer += ld.hs.time
+                    ld = LD(ld, psi, False)
                 good_areas = (ld.areas > min_area)
                 lr *= lr_down**2
 
                 if verbose:
                     print(f"managed to fix {np.sum(good_areas & ~good_areas_prev)} and broke {np.sum(good_areas_prev & ~good_areas)}", flush=True)
+
+            if stuck_in_double:
+                return restart_in_long_double(f'step size {lr:.1e}', it)
 
             if lr <= lr_min:
                 raise RuntimeError("can not find sufficiently small learning rate")
@@ -375,7 +520,26 @@ class OTSolver:
             
             max_err = get_max_err(self.tmn,ld.areas)
             if max_err < err_goal:
+                self.runstats["converged"] = True
                 break
+
+            if long_double_fallback and not use_long_double:
+                # save a restart point for a long double fallback
+                if checkpoint_psi is None and max_err < fallback_max_err:
+                    checkpoint_psi, checkpoint_it = np.array(psi, dtype=np.float64), it
+                # stuck without the step size collapsing: no progress in the maximum error
+                if max_err < best_max_err*(1 - 1e-3):
+                    best_max_err, it_best = max_err, it
+                elif it - it_best >= fallback_patience:
+                    return restart_in_long_double(f'no improvement in max error for {fallback_patience} its', it)
+
+        else:
+            # max_its reached without converging
+            self.runstats["converged"] = False
+            if long_double_fallback and not use_long_double:
+                return restart_in_long_double(f'max_its={max_its} reached', it)
+            warnings.warn(f'OT solver did not converge in {max_its} iterations: max relative area error '
+                          f'{get_max_err(self.tmn,ld.areas):.2e}, goal {err_goal:.2e}', RuntimeWarning)
 
         t11 = time.time()
         if verbose:

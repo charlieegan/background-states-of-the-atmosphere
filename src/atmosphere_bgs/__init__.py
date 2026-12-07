@@ -3,6 +3,8 @@ from atmosphere_bgs.prepare_data import DataLoader
 from atmosphere_bgs.plotting import plot_lag_tess, plot_pressure_surface, get_u
 from atmosphere_bgs.post_processor import PostProcessor
 import atmosphere_bgs.data_io as data_io
+import atmosphere_bgs.physical_params as physical_params
+from atmosphere_bgs.physical_params import get_physical_params, DEFAULT_PHYSICAL_PARAMS
 
 from _atmosphere_bgs import LaguerreDiagram
 
@@ -19,5 +21,8 @@ __all__ = [
     "get_u",
     "PostProcessor",
     "data_io",
+    "physical_params",
+    "get_physical_params",
+    "DEFAULT_PHYSICAL_PARAMS",
     "LaguerreDiagram"
 ]

@@ -2,11 +2,23 @@ import numpy as np
 import _atmosphere_bgs
 import re
 import xarray as xr
+import warnings
+
+from atmosphere_bgs import physical_params as _physical_params
 
 class DataLoader:
     
-    def __init__(self,path,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None):
+    def __init__(self,path=None,ds_integrals=None,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None,merge_top_ratio=100.,physical_params=None):
+        '''
+        physical_params - dictionary of physical constants (see atmosphere_bgs.physical_params).
+                          If None, the one stored in the integrals' attributes is used, or else
+                          the defaults. If given and the integrals also store one, the two must
+                          agree. The OT solver's PhysicalParameters (self.pp) is built from it.
+        p00 - reference pressure; kept for backward compatibility. Overrides physical_params['p00']
+              (with a warning if they differ). Prefer setting p00 in physical_params.
+        '''
         self.mode = mode
+        integral_attrs = None
         if self.mode == 'legacy':
             # parse the input data text file and make a dictionary of data arrays
             print('Reading legacy input data')
@@ -87,8 +99,12 @@ class DataLoader:
             self.data_dict['pvmaxth'] = self.data_dict.pop('MAX PV ON THETA LEVELS')
         
         else:
-            # load the mass and circulation integral data
-            ds_integrals = xr.load_dataset(path)
+            if path is not None:
+                # load the mass and circulation integral data
+                ds_integrals = xr.load_dataset(path)
+            elif ds_integrals is None:
+                raise ValueError('Pass either an xarray dataset (ds_integrals) containing mass and circulation integral data or a path to load this data')
+            integral_attrs = ds_integrals.attrs
             
             # convert into dictionary of numpy arrays 
             # this is to match format of legacy input, since the rest of the code is written using that format, but is also expected to be faster
@@ -100,8 +116,16 @@ class DataLoader:
             for coord in ds_integrals.coords.keys():
                 self.data_dict[coord] = np.squeeze(ds_integrals[coord].values)
         
-        # get physical parameters
-        self.pp = _atmosphere_bgs.PhysicalParameters()
+        # get physical parameters: from the argument, else from the integrals' attributes, else
+        # the defaults (the legacy text input stores none)
+        self.physical_params = _physical_params.resolve(physical_params, integral_attrs,
+                                                        name='the mass and circulation integrals')
+        if p00 is not None and p00 != self.physical_params['p00']:
+            warnings.warn(f"p00 = {p00} overrides physical_params['p00'] = "
+                          f"{self.physical_params['p00']}; potential temperature in the input data "
+                          f"is defined with the latter", RuntimeWarning)
+            self.physical_params['p00'] = float(p00)
+        self.pp = _physical_params.make_pp(self.physical_params)
 
         # assign minimum pressure level and reference pressure to class
         if pmin is None:
@@ -117,16 +141,13 @@ class DataLoader:
             pmin = np.sum(area_top)
         self.pmin = pmin
         
-        if p00 is not None:
-            self.pp.p00 = p00
-        
         # get target measure
-        self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param)
+        self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param,merge_top_ratio=merge_top_ratio)
         
         # record whether or not interpolation has been used
         self.interpolate_onto_grid = interpolate_onto_grid
             
-    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None):
+    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None,merge_top_ratio=100.):
         
         '''Function that defines target measure to be used in the OT problem. 
         
@@ -149,15 +170,24 @@ class DataLoader:
         spherical cap around the pole. smin is defined to exclude a band from the 
         equator of the same mass as this cap.
         
-        Data is typically truncated at some theta level. A row of masses is 
-        added on a theta level that is above the top theta level of the data 
-        to represent the missing data. The input data contains the zonal average 
-        pressure on the top theta level from the 3-d state as a function of latitude. 
+        Data is typically truncated at some theta level. Masses are added above
+        the data to represent the missing data, one for each column of data (each
+        Z value), placed one level spacing above the highest theta level with mass
+        in that column: in an extra column above the top theta level where the top
+        level has mass, otherwise on the theta level above the column's highest
+        level with mass (see get_top_seeds). The input data contains the zonal average
+        pressure on the top theta level from the 3-d state as a function of latitude.
         This is used is used to approximate the mass above the top theta level
         and between sucessive grid points in s.
-        For each grid point s, a corresponding mass point is added at Z satisfying 
-        
+        For each grid point s, a corresponding mass point is added at Z satisfying
+
             s=(1-Z/Omega/a**2)**(1/2).
+
+        The seeds added above the data are flagged in is_top (fictitious cells, excluded
+        from the smooth fields by the PostProcessor).
+        A seed above the data that lies next to a seed on the same theta level with more than
+        merge_top_ratio times its mass (or less than 1/merge_top_ratio) is merged with it, see
+        merge_top_neighbours (merge_top_ratio=None disables this).
         
         If mass is not interpolated then point masses are defined directly from
         input data by differencing cumulative mass integrals to get masses and
@@ -182,11 +212,13 @@ class DataLoader:
                 zam_grid - (nnodes,(nthlev+1)) numpy array; gridded zonal angular momentum values; constant along each row (except at estimated intersection with ground) and increasing with column index
                 th_grid - (nnodes,(nthlev+1)) numpy array; gridded theta values; constant along each column and decreasing with row index
                 mass_grid - (nnodes,(nthlev+1)) numpy array; gridded masses
+                top_grid - (nnodes,(nthlev+1)) boolean array; True where the seed is above the data
             in any case:
                 smin - float; minimum s
                 smax - float; maximum s
                 y - (N,2) numpy array; 2-d locations of point masses in (Z,theta)
                 tmn - (N,) numpy array; target masses associated to points y normalised to sum to area of (s,p) domain [smin,smax]x[pmin,pmax]
+                is_top - (N,) boolean array; True for the seeds added above the data
         '''
         
         # extract input data from the dictionary
@@ -202,7 +234,8 @@ class DataLoader:
         a = pp.a
         eartharea = 4*np.pi*pp.a**2
         Omega = pp.Omega
-        
+        g = self.physical_params['g'] # gravitational acceleration (not in PhysicalParameters)
+
         # reshape data to have rows as pvlevels and columns as theta levels
         npvlev = pvlev.shape[0]
         nthlev = thlev.shape[0]
@@ -218,16 +251,27 @@ class DataLoader:
         
         if bscirc.shape[0] != len(pvlev) or bscirc.shape[1] != len(thlev):
             raise ValueError('Input circulation matrix bscirc should have shape (number of PV levels, number of isentropic levels.)')
-            
+
+        self.check_input_order(latitudes, pvlev, thlev, bsmass)
+
+        # Layer thickness of each theta level, between the half levels (midpoints between
+        # levels, extended by half a spacing at each end), as in the mass integrals. Computed
+        # on the full grid before levels are dropped, so a dropped level does not widen its
+        # neighbours' layers.
+        thlevh = np.concatenate(([thlev[0] - 0.5*(thlev[1]-thlev[0])],
+                                 0.5*(thlev[:-1] + thlev[1:]),
+                                 [thlev[-1] + 0.5*(thlev[-1]-thlev[-2])]))
+        dth = np.absolute(np.diff(thlevh))
+
         # keep only theta levels that have some mass and circulation
         idx = (bsmass[0] > 0)*(bscirc[0] > 0)
         bscirc = bscirc[:,idx]
         bsmass = bsmass[:,idx]
         thlev = thlev[idx]
+        dth = dth[idx]
         nthlev = thlev.shape[0]
-        
-        # Define mass scale factors on each level (final theta level depth is repeated)
-        dth = np.absolute(np.append(np.diff(thlev),thlev[-1]-thlev[-2]))
+
+        # Define mass scale factors on each level
         mass_scale_factor = eartharea*dth
         
         # Define angular momentum scale factor for converting circulation
@@ -288,6 +332,14 @@ class DataLoader:
             
         self.bscirc = bscirc
         self.pvlevs = pvlev
+        # Integrals with PV contours chosen per theta level (e.g. equal-mass bins) store the
+        # contour PVs as pvlev_th (pvlev, thlev), with pvlev a contour index. Only the PV
+        # diagnostic of the post-processing needs them; the target measure uses bsmass/bscirc.
+        if self.mode != 'legacy' and 'pvlev_th' in self.data_dict:
+            pvlev_th = np.asarray(self.data_dict['pvlev_th'])
+            if pvlev_th.shape != (len(pvlev), len(idx)):
+                raise ValueError('pvlev_th should have shape (number of PV levels, number of isentropic levels)')
+            self.pvlevs = pvlev_th[:, idx]
         self.thlevs = thlev
         
         if not interpolate_onto_grid:
@@ -305,13 +357,15 @@ class DataLoader:
             # define vectorised seeds, masses and normalised masses to be used in OT routine
             y = np.vstack([np.ravel(zam),np.ravel(th)]).T
             tm = np.ravel(mass)
-            source_mass = (self.pp.p00 - self.pmin)*(smax - smin)
-            tmn = source_mass*tm/np.sum(tm)
+            # convert masses to areas in the (s,p) cross-section (see the interpolated case)
+            tmn = tm*g/(eartharea/2)*(smax - smin)
             # Retain only points where mass and zonal angular momentum are positive
             idx = np.where((tmn>0)*(y[:,0]>0))
             y = y[idx]
             tm = tm[idx]
             tmn = tmn[idx]
+            is_top = np.zeros(len(tmn),dtype=bool) # no seeds above the data in this case
+            self.n_merged_top = 0
         else:
             
             # Interpolate mass linearly in pseudo-s coordinate onto Gaussian grid of latitudes
@@ -330,7 +384,8 @@ class DataLoader:
             nnodes = len(snodes)+1
             zam_grid = np.nan*np.zeros([nnodes,nthlev+1])
             mass_grid = np.nan*np.zeros([nnodes,nthlev+1])
-            
+            snodes_by_level = [] # cell edges in s on each theta level (ascending, ending at 1)
+
             ## do interpolation on each theta level
             for k, cum_mass_k in enumerate(bsmass.T):
                 # Get points in pseudo-s on k-th theta level, select interpolation
@@ -341,7 +396,13 @@ class DataLoader:
                 sk_min = spseudo_k[0]
                 idx = snodes>sk_min
                 snodes_k = snodes[idx]
-                if (snodes_k[0]-sk_min)/(snodes_k[1]-snodes_k[0])>.1:
+                if len(snodes_k) < 2:
+                    # The outermost contour lies poleward of all but at most one interpolation
+                    # node (e.g. a nearly-underground theta level whose layer covers only a
+                    # tiny polar cap): keep all of its mass in a single cell between sk_min
+                    # and the pole.
+                    snodes_k = np.array([sk_min])
+                elif (snodes_k[0]-sk_min)/(snodes_k[1]-snodes_k[0])>.1:
                     snodes_k = np.hstack([sk_min,snodes_k])
                 else:
                     snodes_k = snodes_k[1:] # discard minimum node
@@ -351,7 +412,8 @@ class DataLoader:
                 spseudo_k = np.append(spseudo_k,1)
                 cum_mass_k = np.append(cum_mass_k,0)
                 snodes_k = np.append(snodes_k,1)
-                
+                snodes_by_level.append(snodes_k)
+
                 # interpolate cumulative mass linearly in s onto interpolation nodes and
                 # difference cumulative mass and rescale to get mass density
                 cm_interp_k = np.interp(snodes_k,spseudo_k,cum_mass_k)
@@ -371,37 +433,19 @@ class DataLoader:
                 rel_mass_loss_k = (np.sum(mass_k)/mass_scale_factor[k] - cum_mass_k[0])/cum_mass_k[0]
                 if np.abs(rel_mass_loss_k) > 1e-11:
                     raise ValueError('Some mass is lost during interpolation on level '+str(k))
-                
-                # add masses to represent the missing theta levels using the same
-                # interpolation nodes as for the top theta level
-                if thlev[k] == np.max(thlev):
-                    # estimate masses and zonal angular momentum using zonal average pressure from 3-d data
-                    ptop = self.data_dict['pzon']   # previously 'BACKGROUND PRESSURE ON TOP BOUNDARY'
-                    ptop = np.flip(ptop) # flip to be ordered accending with latitude
-                    sgrid = np.sin(np.deg2rad(self.data_dict['latitude']))  # previously 'LATITUDES ON GAUSSIAN GRID'
-                    sgrid = np.flip(sgrid) # order to be acsending
-                    
-                    # interpolate zonal average pressure onto interpolation nodes
-                    ptop = np.interp(snodes_k,sgrid,ptop)
-                    
-                    # Compute areas using trapezium rule
-                    mass_top = np.diff(snodes_k)*((ptop[:-1]-self.pmin)+(ptop[1:] - self.pmin))/2
-                    
-                    ## define zonal angular momentum values for extra theta level
-                    s_top = smids_k
-                    zam_top = zam_scale_factor*bscirc_max*(1-s_top**2)
-    
-                    ## define theta value at top to be the maximum theta value plus a level depth
-                    th_top = thlev[0] + (thlev[0]-thlev[1])
-                    
-                    # flip angmom and mass vectors to be ordered increasing in zonal angular momentum (effectively from pole to equator)
-                    nt = len(mass_top)
-                    #zam_grid[:nt,k] = np.flip(zam_top)
-                    #mass_grid[:nt,k] = np.flip(mass_top)
-                    
+
+            # define theta value of the extra top column to be the maximum theta value plus a level depth
+            th_top = thlev[0] + (thlev[0]-thlev[1])
+
             # define theta matrix such that each column corresponds to a theta level and
             # each row corresponds (roughly) to a Z-level
             th_grid = np.vstack(nnodes*[np.hstack([th_top,thlev])])
+
+            # Seeds representing the mass above the data (between the top theta surface and
+            # pmin), one per column of data (row of the grid), all on a single theta level one
+            # level spacing above the top theta level (the extra top column)
+            top_rows, top_cols, zam_top, mass_top = self.get_top_seeds(
+                mass_grid, snodes_by_level, zam_scale_factor*bscirc_max)
                     
             # check total mass is conserved
             total_mass = np.sum(bsmass[0]*mass_scale_factor)
@@ -420,32 +464,46 @@ class DataLoader:
             # Define smin so that areas in (s,p) excluded at pole and equator are the same
             smin = 1-smax
             
-            # rescale mass and add top row
-            source_mass = (self.pp.p00 - self.pmin)*(smax - smin)
-            frac_top = np.sum(mass_top)/source_mass
-            mass_grid = mass_grid*source_mass*(1-frac_top)/np.sum(mass_grid[~np.isnan(mass_grid)])
-            mass_grid[:nt,0] = np.flip(mass_top)
-            zam_grid[:nt,0] = np.flip(zam_top)
+            # Convert masses to areas in the (s,p) cross-section: a strip of width ds has area
+            # 2*pi*a**2*ds = (eartharea/2)*ds, so g*mass/(eartharea/2) is the integral of the
+            # pressure thickness over s (for a hemisphere, s in [0,1], its area-mean pressure
+            # thickness). The factor (smax - smin) accounts for the regions excluded at the
+            # equator and pole. The top seeds (areas in (s,p) between pzon and pmin over s in
+            # [0,1]) are scaled by (smax - smin) in the same way.
+            mass_grid = mass_grid*g/(eartharea/2)*(smax - smin)
+            mass_top = mass_top*(smax - smin)
+            mass_grid[top_rows,top_cols] = mass_top
+            zam_grid[top_rows,top_cols] = zam_top
+            top_grid = np.zeros(zam_grid.shape,dtype=bool)
+            top_grid[top_rows,top_cols] = True
             
+            # merge seeds above the data into a much heavier neighbouring seed on the same theta level
+            self.n_merged_top = 0
+            if merge_top_ratio is not None:
+                self.n_merged_top = self.merge_top_neighbours(zam_grid, mass_grid, top_grid, merge_top_ratio)
+
             # Define vectorised seeds, masses and normalised masses to be used in OT routine
             idx = ~np.isnan(zam_grid)
             zam = zam_grid[idx]
             th = th_grid[idx]
-            
+
             y = np.vstack([zam,th]).T
             tmn = mass_grid[idx]
-            
+            is_top = top_grid[idx]
+
             # Assign variables to the class
             self.zam_grid = zam_grid
             self.th_grid = th_grid
             self.mass_grid = mass_grid
+            self.top_grid = top_grid
         
         # Assign variables to the class
         self.smin = smin
         self.smax = smax
         self.y = y
         self.tmn = tmn
-        
+        self.is_top = is_top # seeds representing the mass above the data (fictitious cells)
+
         if np.any(tmn<0):
             raise ValueError('Some mass is negative after interpoltion and normalisation.')
         
@@ -457,10 +515,136 @@ class DataLoader:
         
         return y, tmn
     
+    def get_top_seeds(self, mass_grid, snodes_by_level, zam_scale):
+        '''Seeds representing the mass above the data, one for each column of data.
+
+        mass_grid - (nnodes,(nthlev+1)) array of data masses (column 0, the extra top column, is
+                    empty); rows are cells in pseudo-s counted from the pole, columns 1.. are the
+                    theta levels in descending order
+        snodes_by_level - list of the cell edges in s on each theta level (ascending, ending at 1);
+                          row r of level k is the cell [s[nk-1-r], s[nk-r]] with nk = len(s)-1
+        zam_scale - zonal angular momentum of a cell at s = 0, i.e. Z = zam_scale*(1-s**2)
+
+        All top seeds are on a single theta level, the extra top column (theta =
+        thlev[0] + (thlev[0]-thlev[1])), one per row with data. For each row i with data, let k
+        be the highest theta level with mass in that row. The top seed's cell in s is the row's
+        cell on level k, clipped so that the cells of successive rows are contiguous and do not
+        overlap; together they cover s from the most equatorward cell to the pole. Its mass is
+        the area between the zonal-mean pressure on the top theta surface (pzon) and pmin over
+        that cell (trapezium rule), and its zonal angular momentum is taken at the cell midpoint.
+        For rows where k is the top level this reproduces the top level's own cells.
+
+        Returns row indices, column indices (into mass_grid), zonal angular momenta and masses.
+        '''
+        has_mass = ~np.isnan(mass_grid[:,1:])
+
+        # zonal average pressure on the top theta surface, ascending in s
+        ptop = np.flip(self.data_dict['pzon'])   # previously 'BACKGROUND PRESSURE ON TOP BOUNDARY'
+        sgrid = np.flip(np.sin(np.deg2rad(self.data_dict['latitude'])))  # previously 'LATITUDES ON GAUSSIAN GRID'
+
+        rows, cols, s_hi, s_lo = [], [], [], []
+        edge = 1.0 # upper edge in s of the next top cell, starting from the pole
+        for i in range(mass_grid.shape[0]):
+            if not has_mass[i].any():
+                continue
+            k = int(np.argmax(has_mass[i])) # highest theta level (thlev descending) with mass in row i
+            snodes_k = snodes_by_level[k]
+            nk = len(snodes_k) - 1
+            lo = min(snodes_k[nk-1-i], edge)
+            if edge - lo <= 0:
+                continue
+            col = 0 # the extra top column (single theta level above the data)
+            rows.append(i); cols.append(col); s_hi.append(edge); s_lo.append(lo)
+            edge = lo
+
+        rows, cols, s_hi, s_lo = (np.array(x) for x in (rows, cols, s_hi, s_lo))
+        p_hi = np.interp(s_hi,sgrid,ptop)
+        p_lo = np.interp(s_lo,sgrid,ptop)
+        mass_top = (s_hi - s_lo)*((p_hi - self.pmin) + (p_lo - self.pmin))/2
+        zam_top = zam_scale*(1 - (.5*(s_hi + s_lo))**2)
+
+        keep = mass_top > 0
+        return rows[keep], cols[keep].astype(int), zam_top[keep], mass_top[keep]
+
+    @staticmethod
+    def merge_top_neighbours(zam_grid, mass_grid, top_grid, ratio):
+        '''Merge seeds above the data into a much heavier neighbouring seed on the same theta level.
+        
+        A seed above the data can land on an existing theta level directly next to that level's
+        last data seed (adjacent row, i.e. neighbouring Z) with a much smaller mass. Such a pair of
+        Laguerre cells is hard for the OT solver (the small cell keeps emptying). For every pair
+        of seeds in adjacent rows of the same column where at least one is a seed above the data
+        and the masses differ by more than the factor ratio, the smaller seed is merged into the
+        larger: masses are summed and Z is the mass-weighted mean (so mass and total zonal angular
+        momentum are conserved); theta is unchanged. The merged seed keeps the larger seed's
+        top_grid flag. Repeated until no pair qualifies. Modifies the arrays in place and returns
+        the number of merges.
+        '''
+        n_merged = 0
+        merged = True
+        while merged:
+            merged = False
+            for c in range(mass_grid.shape[1]):
+                rows = np.where(~np.isnan(mass_grid[:,c]))[0]
+                for a, b in zip(rows[:-1], rows[1:]):
+                    # only a seed above the data next to a data seed (never two top seeds)
+                    if b != a + 1 or top_grid[a,c] == top_grid[b,c]:
+                        continue
+                    ma, mb = mass_grid[a,c], mass_grid[b,c]
+                    if max(ma, mb) <= ratio*min(ma, mb):
+                        continue
+                    big, small = (a, b) if ma >= mb else (b, a)
+                    m = ma + mb
+                    zam_grid[big,c] = (ma*zam_grid[a,c] + mb*zam_grid[b,c])/m
+                    mass_grid[big,c] = m
+                    zam_grid[small,c] = np.nan
+                    mass_grid[small,c] = np.nan
+                    top_grid[small,c] = False
+                    n_merged += 1
+                    merged = True
+                    break # rows of this column changed: rescan
+        return n_merged
+    
+    @staticmethod
+    def check_input_order(latitudes, pvlev, thlev, bsmass, rtol=1e-6):
+        '''Check that the input data is ordered as get_target_measure assumes, and raise a
+        ValueError saying what is wrong if not:
+
+            latitudes - strictly decreasing (pole -> equator for a single hemisphere), as the
+                        latitude grid and pzon are flipped to ascending order before use
+            pvlev     - strictly increasing, so that row 0 of bsmass/bscirc is the outermost
+                        contour (whole hemisphere) and rows move towards the pole
+            thlev     - strictly decreasing (top -> bottom), as the extra theta level above the
+                        data is placed above thlev[0]
+            bsmass    - cumulative masses, so on every theta level row 0 holds the largest mass
+                        (up to a relative tolerance rtol, as the masses are made monotonic later)
+        '''
+        latitudes, pvlev, thlev = (np.atleast_1d(x) for x in (latitudes, pvlev, thlev))
+        problems = []
+        if latitudes.size > 1 and not np.all(np.diff(latitudes) < 0):
+            problems.append('latitudes must be strictly decreasing (pole -> equator); '
+                            f'got {latitudes[0]:g} ... {latitudes[-1]:g}')
+        if pvlev.size > 1 and not np.all(np.diff(pvlev) > 0):
+            problems.append('pvlev must be strictly increasing, so that row 0 is the outermost '
+                            f'(whole-hemisphere) contour; got {pvlev[0]:g} ... {pvlev[-1]:g}')
+        if thlev.size > 1 and not np.all(np.diff(thlev) < 0):
+            problems.append('thlev must be strictly decreasing (top -> bottom); '
+                            f'got {thlev[0]:g} ... {thlev[-1]:g}')
+        if bsmass.ndim == 2 and bsmass.shape[0] > 1:
+            colmax = np.max(bsmass, axis=0)
+            bad = np.where(bsmass[0] < colmax*(1 - rtol))[0]
+            if bad.size > 0:
+                problems.append('bsmass must be cumulative from row 0 (the outermost contour holds '
+                                f'the most mass), but row 0 is not the largest on {bad.size} of '
+                                f'{bsmass.shape[1]} theta levels (first: column {bad[0]}); is the '
+                                'PV order reversed?')
+        if problems:
+            raise ValueError('Input data is not ordered as expected:\n  - ' + '\n  - '.join(problems))
+
     ###################################################################################################################
     # Legacy code for parsing output of IDL mass an circulation integral computations
     
-    def legacy__init__(self,path,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None):
+    def legacy__init__(self,path,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,physical_params=None):
             
         # parse the input data text file and make a dictionary of data arrays
         with open(path) as f:
@@ -530,8 +714,9 @@ class DataLoader:
             self.parse_block(self.latitudes_cnt, "BACKGROUND SURFACE GEOPOTENTIAL")
             self.parse_block(self.isentropic_level_cnt, r"BACKGROUND u\*cos\(phi\) AT EQUATOR ON THETA LEVELS")
         
-        # get physical parameters
-        self.pp = _atmosphere_bgs.PhysicalParameters()
+        # get physical parameters (the legacy text input stores none)
+        self.physical_params = _physical_params.get_physical_params(physical_params, p00=p00)
+        self.pp = _physical_params.make_pp(self.physical_params)
 
         # assign minimum pressure level and reference pressure to class
         if pmin is None:
@@ -546,9 +731,6 @@ class DataLoader:
             area_top = np.diff(sgrid)*(ptop[:-1]+ptop[1:])/2
             pmin = np.sum(area_top)
         self.pmin = pmin
-        
-        if p00 is not None:
-            self.pp.p00 = p00
         
         # get target measure
         self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param)

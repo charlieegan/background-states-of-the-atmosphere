@@ -3,6 +3,7 @@ import numpy as np
 import xarray as xr
 import os
 import _atmosphere_bgs
+from atmosphere_bgs import physical_params as _physical_params
 
 '''
 Script with helper functions for data input and output for background state code.
@@ -10,6 +11,7 @@ Main functions are
 
     get_mlm_data_dict - defines a dictionary of variables from the output of the post-processing step
     save_bgs_to_netCDF - truns the dictionary output by get_mlm_data_dict into an xarray dataset and saves it in netCDF
+    join_hemispheres - joins the northern and (mirrored) southern hemisphere datasets into one global state
     reconstruct_laguerre_diagram - reconstructs Laguerre diagram from generators and domain information saved in the netCDF file
     save_rasterized_sdot_bgs_to_netCDF - rasterizes semi-dicrete optimal transport solution and saves it to netCDF
 '''
@@ -28,6 +30,14 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
     # Helper function to fall back to zeros if an input array is missing
     def _get_data(arr, shape=0):
         return np.nan*np.zeros(shape) if arr is None else arr
+
+    # Store long double arrays (e.g. from a long double OT solve) as float64: netCDF has no long
+    # double type
+    def _to_float64(v):
+        if isinstance(v, np.ndarray) and np.issubdtype(v.dtype, np.floating) and v.dtype.itemsize > 8:
+            return v.astype(np.float64)
+        return v
+    data_dict = {k: _to_float64(v) for k, v in data_dict.items()}
     
     # -------------------------------------------------------------------------
     # 0. Extract coordinate levels and Laguerre cell seed indices from the dictionary (Defaults to None if missing)
@@ -134,7 +144,9 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
         "isentropic_ertel_potential_vorticity": (
             ("latitude", "potential_temperature"),
             _get_data(data_dict.get("isentropic_ertel_potential_vorticity"), shape=(n_lat, n_theta)),
-            {"units": "PVU"},
+            {"units": "K m2 kg-1 s-1",
+             "long_name": "Lait-modified potential vorticity on isentropic levels (equal to Ertel "
+                          "PV below the Lait reference theta; 1 PVU = 1e-6 K m2 kg-1 s-1)"},
         ),
         "eta_level_ertel_potential_vorticity": (
             ("latitude", "eta"),
@@ -224,6 +236,13 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
                                                             {"units": "PVU"}
                                                         )
     
+    # Per-variable attribute overrides supplied with the data (e.g. units that depend on where
+    # the data came from), as data_dict['attrs'] = {variable name: {attribute: value}}
+    for var_name, attrs in data_dict.get("attrs", {}).items():
+        if var_name in data_vars_dict:
+            dims, values, var_attrs = data_vars_dict[var_name]
+            data_vars_dict[var_name] = (dims, values, {**var_attrs, **attrs})
+
     # Delete data variables that have missing dimensions (i.e., if the corresponding coordinate is None)
     data_vars_dict_filtered = dict()
     for var_name, var_tuple in data_vars_dict.items():
@@ -235,6 +254,9 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
     # -------------------------------------------------------------------------
     ds = xr.Dataset(data_vars=data_vars_dict_filtered, coords=coords_dict)
     ds.attrs["experiment_type"] = experiment_type
+    # physical constants used throughout the calculation (physical_params_<key>)
+    if data_dict.get("physical_params") is not None:
+        ds.attrs.update(_physical_params.to_attrs(data_dict["physical_params"]))
     
     if file_path is not None:
         # Create parent directories if they do not exist
@@ -269,6 +291,8 @@ def get_mlm_data_dict(mlm):
     ## Interior variables in latitude/theta coordinates
     data_dict['isentropic_zonal_angular_momentum'] = np.flip(mlm.Z_isentropic.T,axis=1)
     data_dict['isentropic_zonal_wind'] = np.flip(mlm.u_isentropic.T,axis=1)
+    # Lait-modified PV in SI units: q_isentropic is interpolated from the input PV contour levels
+    # (both the legacy IDL files and the Python integrals); see save_bgs_to_netCDF for the label
     data_dict['isentropic_ertel_potential_vorticity'] = np.flip(mlm.q_isentropic.T,axis=1)
     data_dict['isentropic_density'] = np.flip(mlm.r_isentropic.T,axis=1)
     data_dict['isentropic_pressure'] = np.flip(mlm.p_isentropic.T,axis=1)
@@ -285,12 +309,115 @@ def get_mlm_data_dict(mlm):
     data_dict['ld_plims'] = np.array([mlm.sp.pmin,mlm.sp.pmax]) # limits for generating Laguerre tessellation
     data_dict['ld_pbounds'] = np.array([mlm.pmin,mlm.pmax]) # bounds for defining grid
     data_dict['ld_p00'] = np.array([mlm.pp.p00])
+    data_dict['physical_params'] = dict(mlm.physical_params) # saved as global attributes
     
     ## Seeds and weights for Laguerre diagram
     data_dict['ld_seeds'] = mlm.ld.ys
     data_dict['ld_duals'] = mlm.ld.duals
     
     return data_dict
+
+def join_hemispheres(ds_nh, ds_sh, pressure_levels=None, file_path=None):
+    '''Join two hemispheric background states into one global state.
+
+    ds_nh, ds_sh : Datasets from save_bgs_to_netCDF for the northern and southern hemisphere.
+        ds_sh is the solution of the mirrored problem (latitudes as |lat|, PV levels as |PV|),
+        as obtained by flipping the sign of PV and latitude of the southern hemisphere input data.
+    pressure_levels : 1-d array of pressure levels (Pa) for the joined state. Default: as many
+        levels as the finer of the two inputs, evenly spaced in log(p) (i.e. in pseudo-height, as
+        the PostProcessor grid is) between the smallest and largest pressure levels of the two.
+    file_path : optional path to save the joined Dataset as netCDF.
+
+    The southern hemisphere is mapped back by latitude -> -latitude and Ertel PV -> -PV. Zonal
+    angular momentum (and hence zonal wind), potential temperature, density, pressure and
+    geopotential are unchanged by the mirroring, as absolute angular momentum
+    (u + Omega a cos(lat)) a cos(lat) is symmetric about the equator.
+
+    The PostProcessor puts each hemisphere on its own pressure grid and its own theta levels:
+        - (latitude, pressure) fields are interpolated linearly in log(p) onto pressure_levels,
+          with NaN outside each hemisphere's own pressure range. NaN (below ground) propagates to
+          interpolated points next to it, so the masked region can grow by up to one level.
+        - (latitude, potential_temperature) fields are put on the union of the two sets of theta
+          levels, with NaN on levels a hemisphere does not have.
+    Each hemisphere's Laguerre diagram is kept separately, as the ld_* variables with suffix _nh
+    or _sh (and dimensions ld_*_index_nh/_sh), so reconstruct_laguerre_diagram can be applied to
+    either after renaming them back.
+    '''
+    def is_ld(name):
+        return name.startswith('ld_')
+
+    halves = {}
+    for hem, ds in (('nh', ds_nh), ('sh', ds_sh)):
+        if np.any(ds['latitude'].values < 0):
+            raise ValueError(f'ds_{hem} must have latitudes >= 0 (the southern hemisphere as |lat|).')
+        ds = ds.copy()
+        if hem == 'sh':
+            ds = ds.assign_coords(latitude=-ds['latitude'].values)
+            for name in ds.data_vars:
+                if 'ertel_potential_vorticity' in name:
+                    ds[name] = -ds[name]
+        halves[hem] = ds.sortby('latitude')
+
+    # Common pressure grid, interpolating linearly in log(p)
+    if 'pressure' in ds_nh.dims and 'pressure' in ds_sh.dims:
+        if pressure_levels is None:
+            p_lo = min(float(ds['pressure'].min()) for ds in halves.values())
+            p_hi = max(float(ds['pressure'].max()) for ds in halves.values())
+            n_p = max(ds.sizes['pressure'] for ds in halves.values())
+            pressure_levels = np.exp(np.linspace(np.log(p_lo), np.log(p_hi), n_p))
+        log_p = np.log(np.asarray(pressure_levels, dtype=float))
+        for hem, ds in halves.items():
+            p_vars = [name for name in ds.data_vars if 'pressure' in ds[name].dims]
+            interp = (ds[p_vars].assign_coords(log_pressure=('pressure', np.log(ds['pressure'].values)))
+                      .swap_dims(pressure='log_pressure').drop_vars('pressure')
+                      .interp(log_pressure=log_p, method='linear')
+                      .swap_dims(log_pressure='pressure').drop_vars('log_pressure')
+                      .assign_coords(pressure=np.asarray(pressure_levels, dtype=float)))
+            halves[hem] = ds.drop_vars(p_vars + ['pressure']).merge(interp)
+
+    # Common theta levels: the union of both sets
+    if 'potential_temperature' in ds_nh.dims and 'potential_temperature' in ds_sh.dims:
+        th_all = np.union1d(ds_nh['potential_temperature'].values, ds_sh['potential_temperature'].values)
+        for hem, ds in halves.items():
+            halves[hem] = ds.reindex(potential_temperature=th_all)
+
+    # Concatenate everything but the Laguerre-diagram variables along latitude
+    gridded = {hem: ds[[n for n in ds.data_vars if not is_ld(n)]] for hem, ds in halves.items()}
+    lat_nh, lat_sh = gridded['nh']['latitude'].values, gridded['sh']['latitude'].values
+    if lat_sh.max() >= lat_nh.min():
+        raise ValueError('The hemispheres overlap in latitude; cannot concatenate them.')
+    joined = xr.concat([gridded['sh'], gridded['nh']], dim='latitude',
+                       data_vars='all', coords='minimal', compat='override', join='outer')
+    for name in joined.data_vars:
+        joined[name].attrs = dict(ds_nh[name].attrs)
+
+    # Keep each hemisphere's Laguerre diagram, with hemisphere suffixes
+    for hem, ds in halves.items():
+        ld_names = [n for n in ds.data_vars if is_ld(n)]
+        ld = ds[ld_names]
+        ld = ld.rename({n: f'{n}_{hem}' for n in ld_names})
+        ld = ld.rename({d: f'{d}_{hem}' for d in ld.dims})
+        ld = ld.drop_vars([c for c in ld.coords if c not in ld.dims])
+        joined = joined.merge(ld)
+
+    stored_nh = _physical_params.from_attrs(ds_nh.attrs)
+    stored_sh = _physical_params.from_attrs(ds_sh.attrs)
+    if stored_nh is not None and stored_sh is not None:
+        _physical_params.check_consistent(stored_nh, stored_sh, 'northern hemisphere',
+                                          'southern hemisphere')
+    joined.attrs = dict(ds_nh.attrs)
+    joined.attrs['hemispheres'] = ('joined: southern hemisphere (latitude < 0) from the mirrored '
+                                   'solution, with latitude and Ertel PV sign-flipped; ld_*_nh/_sh '
+                                   'are the two Laguerre diagrams')
+
+    if file_path is not None:
+        output_dir = os.path.dirname(file_path)
+        if output_dir and not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+        joined.to_netcdf(file_path)
+        print(f"Successfully saved dataset to: {file_path}")
+
+    return joined
 
 def reconstruct_laguerre_diagram(filepath):
     '''Function to reconstruct the optimal Laguerre diagram from the saved netCDF file.
@@ -306,14 +433,17 @@ def reconstruct_laguerre_diagram(filepath):
     # Open the netCDF file
     ds = xr.open_dataset(filepath)
     
-    # Get default physical and simulation parameters
-    pp = _atmosphere_bgs.PhysicalParameters()
+    # Physical parameters as saved with the solution (physical_params_* attributes); files
+    # written before these were saved have only ld_p00, with the other constants the defaults
+    stored = _physical_params.from_attrs(ds.attrs)
+    if stored is None:
+        stored = _physical_params.get_physical_params(p00=float(ds['ld_p00'].values[0]))
+    pp = _physical_params.make_pp(stored)
     sp = _atmosphere_bgs.SimulationParameters()
     
     # Overwrite domain boundary parameters
     sp.smin, sp.smax = ds['ld_slims'].values
     sp.pmin, sp.pmax = ds['ld_plims'].values
-    pp.p00 = ds['ld_p00'].values[0]
     
     # Create a new instance of the LaguerreDiagram class
     y = np.vstack([ds['ld_zonal_angular_momentum'],ds['ld_potential_temperature']]).T
@@ -345,7 +475,8 @@ def save_rasterized_sdot_bgs_to_netCDF(input_path,experiment_type=None,output_pa
     ld = reconstruct_laguerre_diagram(input_path)
     
     # define relevant latitude levels and pressure levels using pseudo-height coordinate
-    H = 6500
+    stored = _physical_params.from_attrs(ds.attrs)
+    H = stored['H'] if stored is not None else _physical_params.DEFAULT_PHYSICAL_PARAMS['H']
     p00 = ld.phys.p00
     
     s2lat = lambda s : np.rad2deg(np.arcsin(s))
@@ -408,7 +539,8 @@ def save_rasterized_sdot_bgs_to_netCDF(input_path,experiment_type=None,output_pa
         'ld_seeds' : ld.ys,
         'ld_slims' : np.array([ld.sim.smin,ld.sim.smax]),
         'ld_plims' : np.array([ld.sim.pmin,ld.sim.pmax]),
-        'ld_p00' : np.array([ld.phys.p00])
+        'ld_p00' : np.array([ld.phys.p00]),
+        'physical_params' : _physical_params.from_pp(ld.phys, stored)
         }
     
     ds = save_bgs_to_netCDF(data_dict,experiment_type=experiment_type,file_path=output_path)
@@ -531,21 +663,26 @@ def read_ELIPVI_output(input_file_path):
         # Read 2D arrays (flattened in file, reshaped to (iz, nlatinv))
         total_2d_elements = nlatinv * iz
         
+        # All 2-D fields are stored in the same (theta, latitude) order as the latitude and theta
+        # vectors above (and the surface fields); none is reversed. (Flipping temperature, density,
+        # PV and gominv in latitude, as this reader used to, put the mass and the polar-vortex PV at
+        # the wrong latitudes: e.g. the lowest theta with mass then increased towards the pole.)
         prinv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
-        tempinv = np.flip(read_floats(f, total_2d_elements).reshape((iz, nlatinv)),axis=1).T
-        sigmainv = np.flip(read_floats(f, total_2d_elements).reshape((iz, nlatinv)),axis=1).T
+        tempinv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
+        sigmainv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
         uthinv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
-        pvinv = np.flip(read_floats(f, total_2d_elements).reshape((iz, nlatinv)),axis=1).T
-        gominv = np.flip(read_floats(f, total_2d_elements).reshape((iz, nlatinv)),axis=1).T
+        pvinv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
+        gominv = read_floats(f, total_2d_elements).reshape((iz, nlatinv)).T
 
     # define data dictionary with coordiantes and variables
     data_dict = {'latitude_levels': np.rad2deg(rlatinv),
         'potential_temperature_levels': thlev,
         'isentropic_ertel_potential_vorticity': pvinv,
         'isentropic_density': sigmainv,
+        'isentropic_pressure': prinv,
         'isentropic_zonal_wind': uthinv,
         'surface_zonal_wind': usinv,
-        'surface_zonal_wind': zsinv,
+        'surface_zs': zsinv,    # first surface field in the file; meaning not documented (not written to netCDF)
         'surface_pressure': psinv,
         'surface_potential_temperature': tsinv
     }

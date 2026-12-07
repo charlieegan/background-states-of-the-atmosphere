@@ -45,3 +45,8 @@ pybind11Targets.cmake
 .ipynb_checkpoints/
 tests/main.cpp
 experiments/
+
+# Local run output, figures and figure scripts
+figures/
+figures_scripts/
+output/

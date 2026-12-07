@@ -6,23 +6,38 @@ from scipy.special import softmax
 from scipy import sparse
 from scipy.interpolate import PchipInterpolator
 
+from atmosphere_bgs import physical_params
+
 class PostProcessor:
     def __init__(self,solv,bscirc,pvlevs,thlevs,pvmaxth,\
                  res=[180,180],eps=5e-3,nb_threshold=None,nbs=None,nb_type='Lag_cell_8',n_nb_th_levs=None,\
-                 make_surface_adjustments=False,adjust_weights=False,verbose=False):
+                 make_surface_adjustments=False,adjust_weights=False,conserve_surface_mass=True,verbose=False):
+        '''
+        conserve_surface_mass - if True, add a constant to the smooth geopotential Phi_eps so that the
+                                smooth surface pressure (its zero level set) encloses the same mass as
+                                the Laguerre diagram. The smooth geopotential is a softmax-weighted
+                                average of the cell geopotentials, which lies below the exact one (their
+                                maximum) by O(eps*g*H), so without this the smooth surface pressure is
+                                biased low (by ~3 hPa for eps = 5e-3).
+        '''
         
         self.ld = solv.ld
         self.pp = solv.pp
+        self.physical_params = getattr(solv, 'physical_params', None)
+        if self.physical_params is None:
+            self.physical_params = physical_params.from_pp(self.pp)
         self.sp = solv.sp
-        
+        self.is_top = getattr(solv, 'is_top', None) # seeds above the data (fictitious cells)
+
         self.eps = eps
         self.nb_type = nb_type
         if nb_threshold is not None:
             self.nb_threshold = nb_threshold
         self.res = res
+        self.conserve_surface_mass = conserve_surface_mass
         
-        self.g = 9.81 # these should be in pp
-        self.H = 6500 # these should be in pp
+        self.g = self.physical_params['g'] # gravitational acceleration
+        self.H = self.physical_params['H'] # scale height of the pseudo-height -H*log(p/p00)
         
         # Adjust the surface zonal angular momentum to get rid of spurious
         # oscillations in the surface zonal wind
@@ -654,7 +669,12 @@ class PostProcessor:
         if verbose:
             print('Setting up grid for smoothing')
             
-        i_genuine = np.where(th<np.max(th))[0]
+        # Fictitious cells are the seeds representing the mass above the data. If they are not
+        # flagged by the input data, assume they are the cells with the largest theta.
+        if self.is_top is not None and len(self.is_top) == n:
+            i_genuine = np.where(~np.asarray(self.is_top))[0]
+        else:
+            i_genuine = np.where(th<np.max(th))[0]
         verts = np.vstack([ld.get_poly(i) for i in i_genuine])
         pmin = 0.9*np.min(verts[:,1])
         pmax = 1.1*np.max(verts[:,1])
@@ -832,19 +852,11 @@ class PostProcessor:
         return Phi_eps, Z_eps, th_eps, r_eps, sg, pg, lg, hg, s_lower
             
     
-    def get_smooth_lower_surface_pressure(self):
-        '''
-        Get smooth pressure on the lower boundary. First, translate the smoothed 
-        geopotenital by the final Kantorovich dual. Then define the smooth lower
-        pressure surface as the zero level set of the translated smooth geopotential.
-        At each latitude, the zero of geopotential is found by monotone interpolation of
-        pressure as a function of geopotential.
-        '''
+    def _zero_level_pressure(self, Phi_eps):
+        '''Pressure of the zero level set of Phi_eps at each latitude of the grid, by isothermal
+        interpolation between the grid points either side of zero, and the mask of grid points
+        below it (NaN).'''
         pg = self.pg
-        Phi_eps = self.Phi_eps
-        
-        # Translate geopotential by final Kantorovich dual so that zero corresponds
-        # to ground level
         n_lats = pg.shape[1]
         p_lower_eps = np.nan*np.zeros(n_lats)
         surf_mask = np.ones(pg.shape)
@@ -854,10 +866,20 @@ class PostProcessor:
         pu = np.unique(pg)
 
         for i in np.arange(n_lats):
-            
-            i0 = np.argmax(Phi_eps[:,i]<0)
-            i1 = i0 - 1
-            
+
+            # Bracket the zero between the nearest finite values either side of it (isolated grid
+            # points can be NaN, e.g. ones not assigned to a cell by the rasterizer)
+            col = Phi_eps[:,i]
+            finite = np.isfinite(col)
+            below = np.where(finite & (col<0))[0]
+            if len(below) == 0:
+                continue
+            i0 = below[0]
+            above = np.where(finite[:i0])[0]
+            if len(above) == 0:
+                continue
+            i1 = above[-1]
+
             p0 = pu[i0]
             p1 = pu[i1]
             
@@ -871,6 +893,57 @@ class PostProcessor:
             # define mask to mask out grid cells where smooth geopotential is negative
             surf_mask[i0:,i] = np.nan
             
+        return p_lower_eps, surf_mask
+
+    def _mean_lower_pressure(self, p_lower):
+        '''Mean of a surface pressure on the grid latitudes over s in [smin, smax] (trapezium
+        rule in s, extended to smin and smax with the end values).'''
+        s = np.unique(self.sg)
+        ok = np.isfinite(p_lower)
+        if not ok.any():
+            return np.nan
+        p_lower = np.interp(s, s[ok], p_lower[ok]) # fill any latitude without a surface
+        smin, smax = self.ld.sim.smin, self.ld.sim.smax
+        se = np.concatenate([[smin], s, [smax]])
+        pe = np.concatenate([[p_lower[0]], p_lower, [p_lower[-1]]])
+        return np.sum(0.5*(pe[1:] + pe[:-1])*np.diff(se))/(smax - smin)
+
+    def get_smooth_lower_surface_pressure(self):
+        '''
+        Get smooth pressure on the lower boundary. The smoothed geopotential has already been
+        translated by the final Kantorovich dual (apply_smoothing), so that zero corresponds to
+        ground level. The smooth lower pressure surface is the zero level set of the smooth
+        geopotential. At each latitude, the zero of geopotential is found by monotone
+        interpolation of pressure as a function of geopotential.
+
+        If self.conserve_surface_mass, a constant (self.Phi_eps_offset) is first added to
+        Phi_eps so that the mean smooth surface pressure over [smin, smax] equals that of the
+        Laguerre diagram, sum(areas)/(smax - smin) + pmin. The constant is kept in Phi_eps, so the
+        smooth geopotential stays consistent with the surface. Z_eps, th_eps and r_eps come from
+        derivatives of the geopotential and are unchanged by it.
+        '''
+        self.Phi_eps_offset = 0.
+        if self.conserve_surface_mass:
+            ld = self.ld
+            smin, smax = ld.sim.smin, ld.sim.smax
+            self.p_lower_target = np.sum(ld.areas)/(smax - smin) + ld.sim.pmin
+            mismatch = lambda c: (self._mean_lower_pressure(self._zero_level_pressure(self.Phi_eps + c)[0])
+                                  - self.p_lower_target)
+            # the bias is O(eps*g*H); bracket the root, widening if needed
+            width = max(self.eps, 1e-4)*self.g*self.H
+            lo, hi = -width, width
+            for _ in range(20):
+                f_lo, f_hi = mismatch(lo), mismatch(hi)
+                if np.isfinite(f_lo) and np.isfinite(f_hi) and f_lo*f_hi <= 0:
+                    break
+                lo, hi = 2*lo, 2*hi
+            else:
+                raise RuntimeError('Could not find a geopotential offset that conserves the mass '
+                                   'below the smooth surface')
+            self.Phi_eps_offset = optimize.brentq(mismatch, lo, hi, xtol=1e-6)
+            self.Phi_eps = self.Phi_eps + self.Phi_eps_offset
+
+        p_lower_eps, surf_mask = self._zero_level_pressure(self.Phi_eps)
         self.p_lower_eps = p_lower_eps
         self.surf_mask = surf_mask
         
@@ -916,7 +989,7 @@ class PostProcessor:
             pi = p_lower_eps[idx0]
             Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbsi,eps=eps)
             
-            Phi_lower_eps[idx0] = Phi_eps_i - ld.duals[-1]
+            Phi_lower_eps[idx0] = Phi_eps_i - ld.duals[-1] + getattr(self, 'Phi_eps_offset', 0.)
             Z_lower_eps[idx0] = Z_eps_i
             th_lower_eps[idx0] = th_eps_i
             u_lower_eps[idx0] = self.get_u(Z_eps_i,si)
@@ -1028,7 +1101,8 @@ class PostProcessor:
         eartharea = 4*np.pi*self.pp.a**2
         zam_scale_factor = eartharea/2/np.pi
         
-        pvlevs = np.flip(self.pvlevs)
+        # pvlevs is (PV levels,) or, for contours chosen per theta level, (PV levels, theta levels)
+        pvlevs = np.flip(self.pvlevs,axis=0)
         zmom = zam_scale_factor*np.flip(self.bscirc,axis=0)
         q_isentropic = np.nan*np.ones([len(self.thlevs),self.res[1]])
         
@@ -1038,9 +1112,9 @@ class PostProcessor:
             zmom_k = zmom[:,k]
             i0 = np.where(zmom_k>0)
             zmom_k = np.hstack([0,zmom_k[i0]])
-            pvlevs_k = np.hstack([self.pvmaxth[k],pvlevs[i0]])
-            Zk = self.Z_isentropic[k]
-            
+            pvlevs_k = np.hstack([self.pvmaxth[k],(pvlevs if pvlevs.ndim == 1 else pvlevs[:,k])[i0]])
+            Zk = self.Z_isentropic[k].copy() # copy: the -1 placeholders below must not overwrite Z_isentropic
+
             idx_nan = np.isnan(Zk)
             if any(idx_nan):
                 Zk[idx_nan] = -1
@@ -1052,6 +1126,13 @@ class PostProcessor:
                 q_isentropic[k,imax:] = np.interp(Zk[imax:],zmom_k,pvlevs_k)
             else: # otherwise, find where Z is less than maximum value and interpolate from pole to there and extend
                 idx_inrange = imax + np.where(Zk[imax:]<zmom_k_max)[0]
+                if idx_inrange.size == 0:
+                    # No point on this level lies inside the outermost contour of the data
+                    # (Z >= max zonal angular momentum everywhere it is defined), e.g. a
+                    # nearly-underground theta level crossing only a grid point or two near
+                    # the pole: give those points the PV of the outermost contour.
+                    q_isentropic[k,~idx_nan] = pvlevs_k[np.argmax(zmom_k)]
+                    continue
                 q_isentropic[k,idx_inrange] = np.interp(Zk[idx_inrange],zmom_k,pvlevs_k)
                 imax = np.min(idx_inrange)
                 
