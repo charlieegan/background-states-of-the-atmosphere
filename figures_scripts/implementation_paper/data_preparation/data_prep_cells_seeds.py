@@ -1,6 +1,6 @@
 '''
 Data preparation for the OT solve: the Laguerre cells in (s, p) and the seeds in (Z, theta), coloured by PV, without
-and with interpolation of the mass integrals. The state is LC1 at Day 0 on theta levels every 4 K (--dth), with the mass
+and with interpolation of the mass integrals. The state is LC1 at Day 0 on theta levels every 8 K (248 to 400 K), with the mass
 integrals reduced to 10 equal-mass PV bins per level (every 4th of the 40 PV contours; the integrals are cumulative,
 so this is exact), northern hemisphere.
   (a, b) without interpolation (atmosphere_bgs.DataLoader(interpolate_onto_grid=False)): one seed per PV bin and theta
@@ -8,22 +8,17 @@ so this is exact), northern hemisphere.
          on the top theta level);
   (c, d) with interpolation (interpolate_onto_grid=True, skip=5, pmin = 50 hPa): mass interpolated onto about 50 nodes
          in pseudo-s per level, with the PV levels interpolated to the seeds, and a row of seeds above the data
-         (grey: they have no PV). In (d) only every other Z level (--z_stride) and theta level of the seeds is plotted, plus all
-         surface seeds (see seeds_shown).
+         (grey: they have no PV). In (d) only every other Z level of the seeds is plotted (all theta levels), plus
+         all surface seeds (see seeds_shown).
 The PV of a cell is the PV of its seed (DataLoader.q), Ertel PV in PVU.
 The pressure axis of the cells is logarithmic (1050 to 50 hPa).
 
 Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10 pt, panel labels (a)-(d).
 
-Data: <DATA_DIR>/integrals_dth<DTH>/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
+Data: <DATA_DIR>/integrals_dth8/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
 a few minutes; their cells are cached in <repository>/output/implementation_paper/data_preparation (--resolve to redo).
-Usage: python data_prep_cells_seeds.py [--resolve] [--dth=K] [--skip=N --z_stride=M]
-  --dth=K: theta spacing of the integrals (default 4; 2 and 8 also available, 8 K from 248 to 400 K)
-  --skip=N: interpolation onto every N-th latitude node (default 5, about 50 Z levels); e.g. --skip=10 halves the
-            resolution in Z (about 25 Z levels).
-  --z_stride=M: in (d), plot every M-th Z level (default 2; e.g. 1 with --skip=10).
-Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds[_dth<K>][_skip<N>].{pdf,png}
-        (suffixes _dth<K> if --dth is not 4, _skip<N> if --skip is not 5)
+Usage: python data_prep_cells_seeds.py [--resolve]
+Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds.{pdf,png}
 '''
 import os
 import sys
@@ -45,11 +40,9 @@ from paths import DATA_DIR, REPO, journal_style, label_panels   # noqa: E402
 journal_style()
 EXP, DATE = 'lc1', '2001010000'
 BIN_STRIDE = 4                                   # keep every 4th of the 40 PV contours -> 10 bins
-_flag = lambda name, default: int(next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith(name + '=')), default))
-SKIP = _flag('--skip', 5)                        # interpolation nodes: every SKIP-th of the 256 NH latitudes
-Z_STRIDE = _flag('--z_stride', 2)                # seeds plotted in (d): every Z_STRIDE-th Z level
-DTH = _flag('--dth', 4)                          # theta spacing [K] of the integrals (integrals_dth<DTH>)
-TAG = ('' if DTH == 4 else f'_dth{DTH}') + ('' if SKIP == 5 else f'_skip{SKIP}')
+DTH = 8                                          # theta spacing [K] of the integrals (integrals_dth8, 248-400 K)
+SKIP = 5                                         # interpolation nodes: every 5th of the 256 NH latitudes
+Z_STRIDE = 2                                     # seeds plotted in (d): every other Z level
 P_MIN_INTERP = 5000.                             # Pa; top of the domain in the interpolated solve
 CACHE_DIR = os.path.join(REPO, 'output', 'implementation_paper', 'data_preparation')
 FIG_DIR = os.path.join(REPO, 'figures', 'implementation_paper', 'data_preparation')
@@ -86,7 +79,7 @@ def data_loader(interpolate):
 
 def seeds_shown(interpolate, y):
     '''Seeds plotted in (Z, theta). With interpolation, for visibility: every Z_STRIDE-th Z level (grid row, from the pole)
-    and every other theta level (from the top data level), plus all surface seeds (the lowest seed of each Z level)
+    and all theta levels, plus all surface seeds (the lowest seed of each Z level)
     and the seeds above the data on the kept Z levels. Without interpolation, all seeds.'''
     if not interpolate:
         return np.ones(len(y), dtype=bool)
@@ -99,7 +92,7 @@ def seeds_shown(interpolate, y):
     for r in np.unique(row[~top]):
         i = np.where((row == r) & ~top)[0]
         surface[i[np.argmax(col[i])]] = True                # columns run from high to low theta
-    return ((row % Z_STRIDE == 0) & ((col % 2 == 1) | top)) | surface
+    return (row % Z_STRIDE == 0) | surface
 
 
 def cells(interpolate):
@@ -116,7 +109,7 @@ def cells(interpolate):
 
 
 def load(interpolate, resolve):
-    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_dth{DTH}_{f"interp_skip{SKIP}" if interpolate else "raw"}.pkl')
+    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_{"interp" if interpolate else "raw"}.pkl')
     if resolve or not os.path.isfile(path):
         c = cells(interpolate)
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -176,6 +169,6 @@ label_panels(fig, axs, [['(a)', '(b)'], ['(c)', '(d)']])
 
 os.makedirs(FIG_DIR, exist_ok=True)
 for ext in ('pdf', 'png'):
-    out = os.path.join(FIG_DIR, f'data_prep_cells_seeds{TAG}.{ext}')
+    out = os.path.join(FIG_DIR, f'data_prep_cells_seeds.{ext}')
     fig.savefig(out)
     print('saved', out)
