@@ -8,7 +8,7 @@ so this is exact), northern hemisphere.
          on the top theta level);
   (c, d) with interpolation (interpolate_onto_grid=True, skip=5, pmin = 50 hPa): mass interpolated onto about 50 nodes
          in pseudo-s per level, with the PV levels interpolated to the seeds, and a row of seeds above the data
-         (grey: they have no PV). In (d) only every other Z level and theta level of the seeds is plotted, plus all
+         (grey: they have no PV). In (d) only every other Z level (--z_stride) and theta level of the seeds is plotted, plus all
          surface seeds (see seeds_shown).
 The PV of a cell is the PV of its seed (DataLoader.q), Ertel PV in PVU.
 The pressure axis of the cells is logarithmic (1050 to 50 hPa).
@@ -17,8 +17,12 @@ Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10
 
 Data: <DATA_DIR>/integrals_dth2/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
 a few minutes; their cells are cached in <repository>/output/implementation_paper/data_preparation (--resolve to redo).
-Usage: python data_prep_cells_seeds.py [--resolve]
-Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds.{pdf,png}
+Usage: python data_prep_cells_seeds.py [--resolve] [--skip=N --z_stride=M]
+  --skip=N: interpolation onto every N-th latitude node (default 5, about 50 Z levels); e.g. --skip=10 halves the
+            resolution in Z (about 25 Z levels).
+  --z_stride=M: in (d), plot every M-th Z level (default 2; e.g. 1 with --skip=10).
+Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds[_skip<N>].{pdf,png}
+        (the suffix only if --skip is not 5)
 '''
 import os
 import sys
@@ -40,7 +44,10 @@ from paths import DATA_DIR, REPO, journal_style, label_panels   # noqa: E402
 journal_style()
 EXP, DATE = 'lc1', '2001010000'
 BIN_STRIDE = 4                                   # keep every 4th of the 40 PV contours -> 10 bins
-SKIP = 5                                         # interpolation nodes: every 5th of the 256 NH latitudes
+_flag = lambda name, default: int(next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith(name + '=')), default))
+SKIP = _flag('--skip', 5)                        # interpolation nodes: every SKIP-th of the 256 NH latitudes
+Z_STRIDE = _flag('--z_stride', 2)                # seeds plotted in (d): every Z_STRIDE-th Z level
+TAG = '' if SKIP == 5 else f'_skip{SKIP}'
 P_MIN_INTERP = 5000.                             # Pa; top of the domain in the interpolated solve
 CACHE_DIR = os.path.join(REPO, 'output', 'implementation_paper', 'data_preparation')
 FIG_DIR = os.path.join(REPO, 'figures', 'implementation_paper', 'data_preparation')
@@ -76,7 +83,7 @@ def data_loader(interpolate):
 
 
 def seeds_shown(interpolate, y):
-    '''Seeds plotted in (Z, theta). With interpolation, for visibility: every other Z level (grid row, from the pole)
+    '''Seeds plotted in (Z, theta). With interpolation, for visibility: every Z_STRIDE-th Z level (grid row, from the pole)
     and every other theta level (from the top data level), plus all surface seeds (the lowest seed of each Z level)
     and the seeds above the data on the kept Z levels. Without interpolation, all seeds.'''
     if not interpolate:
@@ -90,7 +97,7 @@ def seeds_shown(interpolate, y):
     for r in np.unique(row[~top]):
         i = np.where((row == r) & ~top)[0]
         surface[i[np.argmax(col[i])]] = True                # columns run from high to low theta
-    return ((row % 2 == 0) & ((col % 2 == 1) | top)) | surface
+    return ((row % Z_STRIDE == 0) & ((col % 2 == 1) | top)) | surface
 
 
 def cells(interpolate):
@@ -107,7 +114,7 @@ def cells(interpolate):
 
 
 def load(interpolate, resolve):
-    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_{"interp" if interpolate else "raw"}.pkl')
+    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_{"interp" + TAG if interpolate else "raw"}.pkl')
     if resolve or not os.path.isfile(path):
         c = cells(interpolate)
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -167,6 +174,6 @@ label_panels(fig, axs, [['(a)', '(b)'], ['(c)', '(d)']])
 
 os.makedirs(FIG_DIR, exist_ok=True)
 for ext in ('pdf', 'png'):
-    out = os.path.join(FIG_DIR, f'data_prep_cells_seeds.{ext}')
+    out = os.path.join(FIG_DIR, f'data_prep_cells_seeds{TAG}.{ext}')
     fig.savefig(out)
     print('saved', out)
