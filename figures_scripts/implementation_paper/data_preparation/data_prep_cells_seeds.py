@@ -46,7 +46,8 @@ FIG_DIR = os.path.join(REPO, 'figures', 'implementation_paper', 'data_preparatio
 Q_LEV = np.array([0, 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 15, 20.])   # PVU, as in the 8-panel MLM figure
 CMAP = plt.get_cmap('YlOrRd')
 TOP_COLOUR = '0.82'                              # cells/seeds above the data
-EDGE_LW = .15
+EDGE_LW = .1
+EDGE_COLOUR = (.2, .2, .2, .45)                  # cell boundaries: thin, dark grey, semi-transparent
 P_BOT, P_TOP = 1050., 50.                        # hPa; log-p axis of the cells
 P_TICKS = [1000, 700, 500, 300, 200, 100, 50]
 
@@ -112,7 +113,7 @@ for i, c in enumerate(rows):
     a = axs[i, 0]
     polys = [densify(p/np.array([1., 100.])) for p in c['polys']]    # p in hPa
     face = np.where(top[:, None], matplotlib.colors.to_rgba(TOP_COLOUR), CMAP(norm(np.nan_to_num(qpvu))))
-    a.add_collection(PolyCollection(polys, facecolors=face, edgecolors='k', linewidths=EDGE_LW))
+    a.add_collection(PolyCollection(polys, facecolors=face, edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW))
     a.set_xlim(0, 1)
     a.set_yscale('log')
     a.set_ylim(P_BOT, P_TOP)
