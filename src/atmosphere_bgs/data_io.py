@@ -157,12 +157,12 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
         "isentropic_density": (
             ("latitude", "potential_temperature"),
             _get_data(data_dict.get("isentropic_density"), shape=(n_lat, n_theta)),
-            {"units": "kg m-3"},
+            {"units": "kg m-2 K-1", "long_name": "isentropic density, -(1/g) dp/dtheta"},
         ),
         "surface_isentropic_density": (
             ("latitude",),
             _get_data(data_dict.get("surface_isentropic_density"), shape=(n_lat,)),
-            {"units": "kg m-3"},
+            {"units": "kg m-2 K-1", "long_name": "isentropic density, -(1/g) dp/dtheta"},
         ),
         # Geopotential
         "geopotential": (
