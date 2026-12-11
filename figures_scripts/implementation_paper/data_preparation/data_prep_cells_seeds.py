@@ -101,7 +101,7 @@ for c in rows:
           f'{len(np.unique(c["y"][:, 1]))} theta levels', flush=True)
 
 norm = BoundaryNorm(Q_LEV, CMAP.N, extend='max')
-fig, axs = plt.subplots(2, 2, figsize=(6.7, 5.4), layout='constrained')
+fig, axs = plt.subplots(2, 2, figsize=(6.7, 4.2), layout='constrained')
 th_lim = (min(c['y'][:, 1].min() for c in rows) - 3, max(c['y'][:, 1].max() for c in rows) + 4)
 z_max = max(c['y'][:, 0].max() for c in rows)/1e9*1.02
 
