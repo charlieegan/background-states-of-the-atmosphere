@@ -5,7 +5,7 @@ text width, 6.7 in; Computer Modern serif at 8-10 pt; panel labels (a)-(c); no o
 Top (a: 'Zonal mean zonal wind', b: 'MLM state zonal wind'): zonal wind contours (every 5 m/s; solid u > 0, dashed u < 0, no zero line; each positive multiple of 10 m/s labelled once) against latitude and
 pressure for all days overlaid, coloured by Day: the model zonal mean (left) and the NH MLM state (right; theta levels every 1 K by
 default). Dash-dotted lines of the same colours: zonal-mean / MLM surface pressure.
-Key (heading 'Day') in the top left of each panel.
+Key (heading 'Day') in the top left of the left panel.
 Below (c: 'Zonal wind at 850 hPa'): the zonal wind at 850 hPa (contours every 2.5 m/s; linear in log p between model levels) on a sector of two
 wavelengths (120 degrees of longitude), equator to pole (north polar stereographic), one wedge per Day. The wedges are
 staggered over two rows (Days 0, 2, 4 on top; Days 1, 3, 5 below, shifted by half a wedge and nested between the top
@@ -116,9 +116,10 @@ for a, S, title in ((top[0], zm, 'Zonal mean zonal wind'), (top[1], mlm, 'MLM st
     a.set_ylim(p_bot, P_TOP); a.set_xlim(0, 90); a.set_xticks([0, 15, 30, 45, 60, 75, 90])
     a.set_xlabel(r'$\phi\,[\mathrm{degrees}]$'); a.set_title(title, pad=15)
     a.grid(lw=.3, alpha=.5)
-    a.legend(handles=[Line2D([], [], c=c, lw=1.2, label=f'${d}$') for d, c in zip(DAYS, day_col)], title='Day',
-             loc='upper left', fontsize=6.5, title_fontsize=7, handlelength=1.3, handletextpad=0.4, labelspacing=0.2,
-             borderpad=0.35, framealpha=1.).set_zorder(20)   # opaque, above the contours
+    if a is top[0]:                                           # key in the left panel only
+        a.legend(handles=[Line2D([], [], c=c, lw=1.2, label=f'${d}$') for d, c in zip(DAYS, day_col)], title='Day',
+                 loc='upper left', fontsize=6.5, title_fontsize=7, handlelength=1.3, handletextpad=0.4,
+                 labelspacing=0.2, borderpad=0.35, framealpha=1.).set_zorder(20)   # opaque, above the contours
 top[0].set_ylabel(r'$p\,[\mathrm{hPa}]$')
 plt.setp(top[1].get_yticklabels(), visible=False)
 
