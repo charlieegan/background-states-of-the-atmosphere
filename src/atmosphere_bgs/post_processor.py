@@ -11,7 +11,7 @@ from atmosphere_bgs import physical_params
 class PostProcessor:
     def __init__(self,solv,bscirc,pvlevs,thlevs,pvmaxth,\
                  res=[180,180],eps=5e-3,nb_threshold=None,nbs=None,nb_type='Lag_cell_8',n_nb_th_levs=None,\
-                 make_surface_adjustments=False,adjust_weights=False,conserve_surface_mass=True,verbose=False):
+                 conserve_surface_mass=True,verbose=False):
         '''
         conserve_surface_mass - if True, add a constant to the smooth geopotential Phi_eps so that the
                                 smooth surface pressure (its zero level set) encloses the same mass as
@@ -39,32 +39,10 @@ class PostProcessor:
         self.g = self.physical_params['g'] # gravitational acceleration
         self.H = self.physical_params['H'] # scale height of the pseudo-height -H*log(p/p00)
         
-        # Adjust the surface zonal angular momentum to get rid of spurious
-        # oscillations in the surface zonal wind
-        if make_surface_adjustments:
-            if verbose:
-                print('Adjusting surface Z')
-            Z_adj_surf, i_surf, s_mids = self.adjust_Z_surf(d=2,verbose=verbose)
-            Z_adj = self.ld.ys[:,0].copy()
-            Z_adj[i_surf] = Z_adj_surf
-            self.surf_s_mids = s_mids
-            self.i_surf = i_surf
-            self.Z_adj = Z_adj
-            
-            # Adjust the surface potential temperature to get rid of steps
-            if verbose:
-                print('Adjusting surface theta')
-            th_adj_surf, i_surf, s_mids = self.adjust_th_surf(d=2,verbose=verbose)
-            th_adj = self.ld.ys[:,0].copy()
-            th_adj[i_surf] = th_adj_surf
-            self.surf_s_mids = s_mids
-            self.i_surf = i_surf
-            self.th_adj = th_adj
-            
         # Smooth geopotential and obtain Z and theta from balance relations
         if verbose:
             print('Obtaining smooth fields')
-        self.apply_smoothing(eps=eps,nb_threshold=nb_threshold,nbs=nbs,nb_type=nb_type,n_nb_th_levs=n_nb_th_levs,adjust_weights=adjust_weights,verbose=verbose);
+        self.apply_smoothing(eps=eps,nb_threshold=nb_threshold,nbs=nbs,nb_type=nb_type,n_nb_th_levs=n_nb_th_levs,verbose=verbose);
         
         # Define smooth u from smooth Z
         self.u_eps = self.get_u(self.Z_eps,self.sg)
@@ -78,9 +56,6 @@ class PostProcessor:
         if verbose:
             print('Obtaining smooth lower surface variables')
         self.get_smooth_lower_surface_vars(eps=eps)
-        
-        if make_surface_adjustments:
-            self.interpolate_adjusted_lower_surface_vars()
         
         # Push to isentropic coordinates
         self.bscirc = bscirc
@@ -125,208 +100,6 @@ class PostProcessor:
         Omega = self.pp.Omega
         a = self.pp.a
         return Z/a/np.sqrt(1-s**2) - Omega*a*np.sqrt(1-s**2)
-    
-    def adjust_Z_surf(self,d=2,verbose=False):
-        '''
-        Function adjusts Laguerre-cell-based surface zonal angular momentum to
-        remove spurious oscillations in surface wind. The (approximate) L2-norm of
-        the d-th derivative of zonal wind is minimised subject to the corresponding
-        surface Z values being constrained between midpoints of adjacent initial
-        surface Z values.
-
-        Parameters
-        ----------
-        solv : solution of the OT problem
-        verbose : boolean
-        plot : boolean
-
-        Returns
-        -------
-        Z_adj : numpy array of adjusted surface Z values
-        i_surf : integer numpy array of surface cell indices
-        s_mids : midpoints in s of boundary-cell intersections
-        '''
-        # Get left endpoints of cell-surface intersections
-        ld = self.ld
-        n = len(ld.ys)
-        s_end_pts_all = np.vstack([np.min(e.ls.x[:,0]) for e in ld.edglist if e.pj>n+6])
-        i_surf = np.hstack([e.pi-6 for e in ld.edglist if e.pj>n+6])
-        s_end_pts = np.hstack([np.min(s_end_pts_all[np.where(i_surf==i)[0]]) for i in np.unique(i_surf)])
-        i_idx_sort = np.argsort(s_end_pts)
-        i_surf = np.unique(i_surf)[i_idx_sort]
-        s_l_end_pts = s_end_pts[i_idx_sort]
-        s_r_end_pts = np.append(s_l_end_pts[1:],ld.sim.smax)
-        s_mids = (s_l_end_pts + s_r_end_pts)/2
-        
-        # Get surface Z values and define bounds on u using modpoints of neighbouring surface values
-        Z = ld.ys[:,0]
-        Z_surf = Z[i_surf]
-
-        Z_l_nb = np.hstack([np.roll(Z_surf,shift=-1)[:-1],np.min(Z)])
-        Z_u_nb = np.hstack([np.max(Z),np.roll(Z_surf,shift=1)[1:]])
-
-        Z_lb = .5*(Z_surf + Z_l_nb)
-        Z_ub = .5*(Z_surf + Z_u_nb)
-        
-        u_lb0 = np.squeeze(self.get_u(Z_lb,s_mids))
-        u_ub0 = np.squeeze(self.get_u(Z_ub,s_mids))
-        
-        u_lb = np.min(np.stack([u_lb0,u_ub0]),axis=0)
-        u_ub = np.max(np.stack([u_lb0,u_ub0]),axis=0)
-        
-        bds = optimize.Bounds(lb=u_lb,ub=u_ub)
-            
-        # Define loss as the integral of third derivative of u squared
-        K = len(s_mids)
-        if d == 1:
-            D = -np.eye(K-1,K,k=0) + np.eye(K-1,K,k=1)
-        elif d == 2:
-            D = np.eye(K-2,K,k=0) - 2*np.eye(K-2,K,k=1) + np.eye(K-2,K,k=2)
-        elif d == 3:
-            D = -np.eye(K-3,K,k=0) + 3*np.eye(K-3,K,k=1) - 3*np.eye(K-3,K,k=2) + np.eye(K-3,K,k=3)
-        Q = D.T @ D
-        
-        loss = lambda u_adj : 0.5 * u_adj @ Q @ u_adj
-        jac = lambda u_adj : Q @ u_adj
-        hess = lambda u_adj : Q
-        
-        # Initialise using 10-point rolling average u adjusted to satisfy the bounds
-        u_orig = self.get_u(Z_surf,s_mids)
-        max_shift = 5
-        u_init = np.mean([np.roll(u_orig,shift=shift) for shift in np.arange(-max_shift,max_shift+1)],axis=0)
-        u_init[:max_shift] = u_orig[:max_shift]
-        u_init[-max_shift:] = u_orig[-max_shift:]
-        
-        i_ub_ex = np.where(u_init>u_ub)[0]
-        i_lb_ex = np.where(u_init<u_lb)[0]
-        u_init[i_ub_ex] = u_ub[i_ub_ex]
-        u_init[i_lb_ex] = u_lb[i_lb_ex]
-        
-        tol = 1e-3
-        if verbose:
-            print('Optimising for surface zonal wind')
-        opt_res = optimize.minimize(loss,x0=u_init.copy(),bounds=bds,jac=jac,hess=hess,method='trust-constr',tol=tol)
-        
-        if verbose:
-            print(f"Adjustment of surface zonal angular momentum successful: {opt_res.success}")
-        
-        # Define adjusted surface Z
-        u_adj = opt_res.x
-        Omega = self.pp.Omega
-        a = self.pp.a
-        Z_adj = Omega*a**2*(1-s_mids**2) + u_adj*a*np.sqrt(1-s_mids**2)
-        
-        # fig, ax = plt.subplots(1,1,dpi=200)
-        # ax.plot(s_mids,u_orig,lw=1,label='Original u',alpha=0.4)
-        # ax.plot(s_mids,u_adj,label='Adjusted u',lw=1,alpha=0.9)
-        # ax.plot(s_mids,u_ub,label='Max u',lw=1,alpha=0.4,ls='--',c='k')
-        # ax.plot(s_mids,u_lb,label='Min u',lw=1,alpha=0.4,ls='--',c='k')
-        # ax.set_ylabel('$u_s$')
-        # ax.set_xlabel('$s$')
-        # ax.legend()    
-        # ax.set_title('Minimising 2nd derivative')
-                
-        self.surf_adjustments_u = {'orig' : u_orig,
-                                   'adj' : u_adj,
-                                   'lb' : u_lb,
-                                   'ub' : u_ub}
-            
-        return Z_adj, i_surf, s_mids
-    
-    def adjust_th_surf(self,d=1,verbose=False):
-        '''
-        Function adjusts Laguerre-cell-based surface theta to
-        remove big steps. The (approximate) L2-norm of
-        the d-th derivative of surface theta is minimised subject to each theta 
-        value being constrained between neighbouring theta levels
-        
-        Parameters
-        ----------
-        solv : solution of the OT problem
-        verbose : boolean
-        plot : boolean
-
-        Returns
-        -------
-        th_adj : numpy array of adjusted surface theta values
-        i_surf : integer numpy array of surface cell indices
-        s_mids : midpoints in s of boundary-cell intersections
-        '''
-        # Get left endpoints of cell-surface intersections
-        ld = self.ld
-        n = len(ld.ys)
-        s_end_pts_all = np.vstack([np.min(e.ls.x[:,0]) for e in ld.edglist if e.pj>n+6])
-        i_surf = np.hstack([e.pi-6 for e in ld.edglist if e.pj>n+6])
-        s_end_pts = np.hstack([np.min(s_end_pts_all[np.where(i_surf==i)[0]]) for i in np.unique(i_surf)])
-        i_idx_sort = np.argsort(s_end_pts)
-        i_surf = np.unique(i_surf)[i_idx_sort]
-        s_l_end_pts = s_end_pts[i_idx_sort]
-        s_r_end_pts = np.append(s_l_end_pts[1:],ld.sim.smax)
-        s_mids = (s_l_end_pts + s_r_end_pts)/2
-        
-        # Get surface theta values and define bounds on theta using midpoints to neighbouring theta levels
-        th = ld.ys[:,1]
-        th_surf_orig = th[i_surf]
-        
-        th_levs = np.unique(th)
-        th_diffs = np.diff(th_levs)
-        th_diffs = np.hstack([th_diffs[0],th_diffs,th_diffs[-1]])
-        idx = np.where(th_surf_orig[:,None]==th_levs)[1]
-        th_ub = th_surf_orig + th_diffs[idx+1]/2
-        th_lb = th_surf_orig - th_diffs[idx]/2
-        
-        bds = optimize.Bounds(lb=th_lb,ub=th_ub)
-            
-        # Define loss as the integral of third derivative of u squared
-        K = len(s_mids)
-        if d == 1:
-            D = -np.eye(K-1,K,k=0) + np.eye(K-1,K,k=1)
-        elif d == 2:
-            D = np.eye(K-2,K,k=0) - 2*np.eye(K-2,K,k=1) + np.eye(K-2,K,k=2)
-        elif d == 3:
-            D = -np.eye(K-3,K,k=0) + 3*np.eye(K-3,K,k=1) - 3*np.eye(K-3,K,k=2) + np.eye(K-3,K,k=3)
-        Q = D.T @ D
-        
-        loss = lambda th_adj : 0.5 * th_adj @ Q @ th_adj
-        jac = lambda th_adj : Q @ th_adj
-        hess = lambda th_adj : Q
-        
-        # Initialise using 10-point rolling average u adjusted to satisfy the bounds
-        max_shift = 5
-        th_init = np.mean([np.roll(th_surf_orig,shift=shift) for shift in np.arange(-max_shift,max_shift+1)],axis=0)
-        th_init[:max_shift] = th_surf_orig[:max_shift]
-        th_init[-max_shift:] = th_surf_orig[-max_shift:]
-        
-        i_ub_ex = np.where(th_init>th_ub)[0]
-        i_lb_ex = np.where(th_init<th_lb)[0]
-        th_init[i_ub_ex] = th_ub[i_ub_ex]
-        th_init[i_lb_ex] = th_lb[i_lb_ex]
-        
-        tol = 1e-3
-        opt_res = optimize.minimize(loss,x0=th_init.copy(),bounds=bds,jac=jac,hess=hess,method='trust-constr',tol=tol)
-        
-        if verbose:
-            print(f"Adjustment of surface theta successful: {opt_res.success}")
-        
-        # Define adjusted surface Z
-        th_adj = opt_res.x
-        
-        # fig, ax = plt.subplots(1,1,dpi=200)
-        # ax.plot(s_mids,th_surf_orig,lw=1,label='Original $\\theta$',alpha=0.4)
-        # ax.plot(s_mids,th_adj,label='Adjusted $\\theta$',lw=1,alpha=0.9)
-        # ax.plot(s_mids,th_ub,label='Max $\\theta$',lw=1,alpha=0.4,ls='--',c='k')
-        # ax.plot(s_mids,th_lb,label='Min $\\theta$',lw=1,alpha=0.4,ls='--',c='k')
-        # ax.set_ylabel('$\\theta_s$')
-        # ax.set_xlabel('$s$')
-        # ax.legend()    
-        # ax.set_title('Minimising 2nd derivative')
-        
-        self.surf_adjustments_th = {'orig' : th_surf_orig,
-                                    'adj' : th_adj,
-                                    'lb' : th_lb,
-                                    'ub' : th_ub}
-        
-        return th_adj, i_surf, s_mids
     
     def get_cost(self,s,p,Z,th):
         '''Evaluate cost function at ((s,p),(Z,th))'''
@@ -469,7 +242,7 @@ class PostProcessor:
     # dZ_ds_fd = np.diff(Zr)/np.diff(srr)
     # dZ_ds_r = dZ2_ds[i0][i1]
 
-    def apply_smoothing_local(self,s,p,isub=None,eps=5e-3,adjust_weights=False):
+    def apply_smoothing_local(self,s,p,isub=None,eps=5e-3):
         '''Function to apply smoothing on a given set of points (s,p) using the
         Laguerre cell neighbourhood isub to compute softmax with smoothing parameter
         eps. Returns evaluation of analytic formulas for smooth variables at (s,p).
@@ -482,16 +255,11 @@ class PostProcessor:
             
         The smooth zonal angular momentum and potential temperature are defined to
         satisfy gradient wind and hydrostatic balance with the smooth geopotential.
-            
-        If adjust_weights is set to True then adjusted values of surface Z are used
-        to compute softmax weights. Otherwise, the original values of Z are used.
+
         '''
         # Extract variables and parameters from the Laguerre diagram
         ld = self.ld
-        if adjust_weights and hasattr(self,'Z_adj'):
-            Z = self.Z_adj
-        else:
-            Z = self.ld.ys[:,0]
+        Z = self.ld.ys[:,0]
         th = self.ld.ys[:,1]
         Omega = self.pp.Omega
         a = self.pp.a
@@ -622,7 +390,7 @@ class PostProcessor:
         return Phi_eps, Z_eps, th_eps, r_eps
 
 
-    def apply_smoothing(self,eps=5e-3,nb_threshold=1e-5,nbs=None,nb_type=None,n_nb_th_levs=None,adjust_weights=True,verbose=False):
+    def apply_smoothing(self,eps=5e-3,nb_threshold=1e-5,nbs=None,nb_type=None,n_nb_th_levs=None,verbose=False):
 
         ld = self.ld
         th = ld.ys[:,1]
@@ -808,7 +576,7 @@ class PostProcessor:
                 
             # compute the softmax using only the neighbour cells
             if len(si)>0:
-                Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbs[i],eps=eps,adjust_weights=adjust_weights)
+                Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbs[i],eps=eps)
                 
                 # assign smooth values to matrices
                 Phi_eps[ig] = Phi_eps_i
@@ -1005,35 +773,6 @@ class PostProcessor:
                         
         return Phi_lower_eps, Z_lower_eps, th_lower_eps, u_lower_eps, r_lower_eps
     
-    def interpolate_adjusted_lower_surface_vars(self):
-        '''Function interpolates adjusted lower boundary variables
-        Z, theta and u onto grid and sets as class attributes'''
-        pp = self.pp
-        sgu = np.unique(self.sg) # grid points in s
-        
-        i_surf = self.i_surf # surface Laguerre cell indices
-        Z_adj = self.Z_adj[i_surf] # surface zonal angular momentum at Lag-cell midpoints
-        th_adj = self.th_adj[i_surf] # surface theta at Lag-cell midpoints
-        smids = self.surf_s_mids
-        
-        # interpolate Z using pseudo-s coordinate (1-z/Omega/a^2)^{1/2}, which is approximately linear in s
-        s_pseudo = np.sqrt(1-Z_adj/pp.Omega/pp.a**2)
-        s_pseudo_interp = np.interp(sgu,smids,s_pseudo)
-        Z_lower_adj = pp.Omega*pp.a**2*(1-s_pseudo_interp**2)
-        
-        # interpolate theta linearly in s
-        th_lower_adj = np.interp(sgu,smids,th_adj)
-        
-        # define u from Z and s-coordinates
-        u_lower_adj = self.get_u(Z_lower_adj, sgu)
-        
-        # assign variables to class
-        self.Z_lower_adj = Z_lower_adj
-        self.th_lower_adj = th_lower_adj
-        self.u_lower_adj = u_lower_adj
-        
-        return
-        
     def push_forward_to_insentropic_coords(self):
 
         # Get the unique (sine-of-)latitudes, pressure levels and theta levels
