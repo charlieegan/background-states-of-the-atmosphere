@@ -10,6 +10,7 @@ so this is exact), northern hemisphere.
          in pseudo-s per level, with the PV levels interpolated to the seeds, and a row of seeds above the data
          (grey: they have no PV).
 The PV of a cell is the PV of its seed (DataLoader.q), Ertel PV in PVU.
+The pressure axis of the cells is logarithmic (1050 to 10 hPa; the cells above the data reach up to 0.01 hPa).
 
 Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10 pt, panel labels (a)-(d).
 
@@ -28,6 +29,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection
 from matplotlib.colors import BoundaryNorm
+from matplotlib.ticker import FixedLocator, FixedFormatter, NullLocator
 import atmosphere_bgs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +46,15 @@ Q_LEV = np.array([0, 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 15, 20.])   # PVU
 CMAP = plt.get_cmap('YlOrRd')
 TOP_COLOUR = '0.82'                              # cells/seeds above the data
 EDGE_LW = .15
+P_BOT, P_TOP = 1050., 10.                        # hPa; log-p axis of the cells (the seeds above the data reach 0.01 hPa)
+P_TICKS = [1000, 500, 200, 100, 50, 20, 10]
+
+
+def densify(poly, n=12):
+    '''Polygon with n points per edge, so that its edges (straight in (s, p)) are drawn correctly on the log-p axis.'''
+    nxt = np.roll(poly, -1, axis=0)
+    t = np.linspace(0., 1., n, endpoint=False)[None, :, None]
+    return (poly[:, None, :] + t*(nxt - poly)[:, None, :]).reshape(-1, 2)
 
 
 def northern_half(full):
@@ -98,11 +109,15 @@ for i, c in enumerate(rows):
     top = c['is_top']
     # (a, c) Laguerre cells in (s, p)
     a = axs[i, 0]
-    polys = [p/np.array([1., 100.]) for p in c['polys']]          # p in hPa
+    polys = [densify(p/np.array([1., 100.])) for p in c['polys']]    # p in hPa
     face = np.where(top[:, None], matplotlib.colors.to_rgba(TOP_COLOUR), CMAP(norm(np.nan_to_num(qpvu))))
     a.add_collection(PolyCollection(polys, facecolors=face, edgecolors='k', linewidths=EDGE_LW))
     a.set_xlim(0, 1)
-    a.set_ylim(1050, 0)
+    a.set_yscale('log')
+    a.set_ylim(P_BOT, P_TOP)
+    a.yaxis.set_major_locator(FixedLocator(P_TICKS))
+    a.yaxis.set_major_formatter(FixedFormatter([str(t) for t in P_TICKS]))
+    a.yaxis.set_minor_locator(NullLocator())
     a.set_ylabel(r'$p$ [hPa]')
     # (b, d) seeds in (Z, theta)
     b = axs[i, 1]
