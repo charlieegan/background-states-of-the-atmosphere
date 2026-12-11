@@ -125,9 +125,7 @@ for i, c in enumerate(rows):
     sc = b.scatter(c['y'][~top, 0]/1e9, c['y'][~top, 1], c=qpvu[~top], cmap=CMAP, norm=norm, s=3,
                    edgecolors='0.3', linewidths=.12)
     if top.any():
-        b.scatter(c['y'][top, 0]/1e9, c['y'][top, 1], s=4, facecolors='none', edgecolors='0.45', linewidths=.4,
-                  label='above the data')
-        b.legend(loc='lower left', frameon=False, handletextpad=.2, borderaxespad=.3)
+        b.scatter(c['y'][top, 0]/1e9, c['y'][top, 1], s=3, facecolors=TOP_COLOUR, edgecolors='0.3', linewidths=.12)
     b.set_xlim(z_max, 0)
     b.set_ylim(*th_lim)
     b.set_ylabel(r'$\theta$ [K]')
@@ -136,11 +134,7 @@ axs[1, 0].set_xlabel(r'$s = \sin\phi$')
 axs[1, 1].set_xlabel(r'$Z$ [$10^9$ m$^2$ s$^{-1}$]')
 for a in axs[0]:
     a.tick_params(labelbottom=False)
-axs[0, 0].set_title('Laguerre cells', pad=15)
-axs[0, 1].set_title('Seeds', pad=15)
-for i, t in enumerate(['Without interpolation', 'Interpolated, with seeds above the data']):
-    axs[i, 1].annotate(t, xy=(1.03, .5), xycoords='axes fraction', rotation=-90, ha='left', va='center')
-cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=CMAP), ax=axs, location='right', shrink=.85, pad=.06,
+cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=CMAP), ax=axs, location='right', shrink=.85, pad=.03,
                   ticks=Q_LEV[[0, 2, 3, 5, 7, 9, 11, 13]])
 cb.set_label('PV [PVU]')
 label_panels(fig, axs, [['(a)', '(b)'], ['(c)', '(d)']])
