@@ -7,7 +7,7 @@ zonal means.
 |---|---|
 | `lc_day0_mlm_state_8panel.py` | `lc1_lc2_MLM_state_day0.{pdf,png}`: Θ and Z, u and Φ, r, q at Day 0 |
 | `lc_surface_vars_lc1_lc2.py` | `lc1_lc2_surface_vars_MLM_1K_2K_vs_zonal-mean_day0.{pdf,png}`: p_s, θ_s, u_s at Day 0 |
-| `lc_u850_evolution.py lc1` / `lc2` | `lc{1,2}_MLM_vs_zonal-mean_u850_evolution.png`: u over Days 0–5 |
+| `lc_u850_evolution.py lc1` / `lc2` | `lc{1,2}_MLM_vs_zonal-mean_u850_evolution.{pdf,png}`: u over Days 0–5 |
 
 ## Data
 
