@@ -52,5 +52,7 @@ figures_scripts/*
 !figures_scripts/implementation_paper/
 figures_scripts/implementation_paper/*
 !figures_scripts/implementation_paper/lifecycles/
+!figures_scripts/implementation_paper/data_preparation/
 figures_scripts/implementation_paper/lifecycles/__pycache__/
+figures_scripts/implementation_paper/data_preparation/__pycache__/
 output/

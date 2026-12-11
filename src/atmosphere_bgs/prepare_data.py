@@ -213,12 +213,18 @@ class DataLoader:
                 th_grid - (nnodes,(nthlev+1)) numpy array; gridded theta values; constant along each column and decreasing with row index
                 mass_grid - (nnodes,(nthlev+1)) numpy array; gridded masses
                 top_grid - (nnodes,(nthlev+1)) boolean array; True where the seed is above the data
+                q_grid - (nnodes,(nthlev+1)) numpy array; PV of the gridded seeds (see q)
             in any case:
                 smin - float; minimum s
                 smax - float; maximum s
                 y - (N,2) numpy array; 2-d locations of point masses in (Z,theta)
                 tmn - (N,) numpy array; target masses associated to points y normalised to sum to area of (s,p) domain [smin,smax]x[pmin,pmax]
                 is_top - (N,) boolean array; True for the seeds added above the data
+                q - (N,) numpy array; Ertel PV of each seed and its Laguerre cell. Without interpolation,
+                    the PV level (contour value) of the seed's row; with interpolation, the PV levels
+                    interpolated linearly in pseudo-s to the seed (with the maximum PV of the level at the
+                    pole), NaN for the seeds above the data. Not updated if y, tmn are re-gridded outside
+                    this function (e.g. by merging seeds).
         '''
         
         # extract input data from the dictionary
@@ -264,11 +270,11 @@ class DataLoader:
         dth = np.absolute(np.diff(thlevh))
 
         # keep only theta levels that have some mass and circulation
-        idx = (bsmass[0] > 0)*(bscirc[0] > 0)
-        bscirc = bscirc[:,idx]
-        bsmass = bsmass[:,idx]
-        thlev = thlev[idx]
-        dth = dth[idx]
+        lev_idx = (bsmass[0] > 0)*(bscirc[0] > 0)
+        bscirc = bscirc[:,lev_idx]
+        bsmass = bsmass[:,lev_idx]
+        thlev = thlev[lev_idx]
+        dth = dth[lev_idx]
         nthlev = thlev.shape[0]
 
         # Define mass scale factors on each level
@@ -337,10 +343,13 @@ class DataLoader:
         # diagnostic of the post-processing needs them; the target measure uses bsmass/bscirc.
         if self.mode != 'legacy' and 'pvlev_th' in self.data_dict:
             pvlev_th = np.asarray(self.data_dict['pvlev_th'])
-            if pvlev_th.shape != (len(pvlev), len(idx)):
+            if pvlev_th.shape != (len(pvlev), len(lev_idx)):
                 raise ValueError('pvlev_th should have shape (number of PV levels, number of isentropic levels)')
-            self.pvlevs = pvlev_th[:, idx]
+            self.pvlevs = pvlev_th[:, lev_idx]
         self.thlevs = thlev
+        # contour PVs as a (PV levels, theta levels) matrix, and the maximum PV on each kept level
+        pvlevs_mat = self.pvlevs if np.ndim(self.pvlevs) == 2 else np.tile(np.asarray(self.pvlevs)[:,None], (1, nthlev))
+        pvmaxth = np.asarray(self.data_dict['pvmaxth'], dtype=float)[lev_idx] if 'pvmaxth' in self.data_dict else None
         
         if not interpolate_onto_grid:
             # define matrix of theta values
@@ -357,6 +366,8 @@ class DataLoader:
             # define vectorised seeds, masses and normalised masses to be used in OT routine
             y = np.vstack([np.ravel(zam),np.ravel(th)]).T
             tm = np.ravel(mass)
+            # PV of each seed: the PV level (contour value) of its row
+            q = np.ravel(pvlevs_mat)
             # convert masses to areas in the (s,p) cross-section (see the interpolated case)
             tmn = tm*g/(eartharea/2)*(smax - smin)
             # Retain only points where mass and zonal angular momentum are positive
@@ -364,6 +375,7 @@ class DataLoader:
             y = y[idx]
             tm = tm[idx]
             tmn = tmn[idx]
+            q = q[idx]
             is_top = np.zeros(len(tmn),dtype=bool) # no seeds above the data in this case
             self.n_merged_top = 0
         else:
@@ -384,6 +396,7 @@ class DataLoader:
             nnodes = len(snodes)+1
             zam_grid = np.nan*np.zeros([nnodes,nthlev+1])
             mass_grid = np.nan*np.zeros([nnodes,nthlev+1])
+            q_grid = np.nan*np.zeros([nnodes,nthlev+1])
             snodes_by_level = [] # cell edges in s on each theta level (ascending, ending at 1)
 
             ## do interpolation on each theta level
@@ -394,6 +407,14 @@ class DataLoader:
                 # prohibitively small masses. In case, discard the minimum node.
                 spseudo_k = spseudo[:,k]
                 sk_min = spseudo_k[0]
+                # PV levels of this theta level at their pseudo-s, with the maximum PV at the pole
+                # (as in PostProcessor), for interpolating PV to the seeds
+                fin = np.isfinite(pvlevs_mat[:,k])
+                s_q_k = spseudo_k[fin]
+                q_lev_k = pvlevs_mat[fin,k]
+                if pvmaxth is not None:
+                    s_q_k = np.append(s_q_k, 1.)
+                    q_lev_k = np.append(q_lev_k, pvmaxth[k])
                 idx = snodes>sk_min
                 snodes_k = snodes[idx]
                 if len(snodes_k) < 2:
@@ -422,12 +443,15 @@ class DataLoader:
                 # get midpoints in s and define corresponding angular momentum values
                 smids_k = .5*(snodes_k + np.roll(snodes_k,shift=1))[1:]
                 zam_k = zam_scale_factor*bscirc_max*(1-smids_k**2)
+                # PV of each seed: the PV levels interpolated linearly in pseudo-s to the seed
+                q_k = np.interp(smids_k, s_q_k, q_lev_k)
                 
                 # flip angmom and mass vectors to be ordered increasing in zonal angular
                 # momentum (effectively from pole to equator) and assign to matrices
                 nk = len(mass_k)
                 zam_grid[:nk,k+1] = np.flip(zam_k)
                 mass_grid[:nk,k+1] = np.flip(mass_k)
+                q_grid[:nk,k+1] = np.flip(q_k)
                 
                 # check that no mass is lost
                 rel_mass_loss_k = (np.sum(mass_k)/mass_scale_factor[k] - cum_mass_k[0])/cum_mass_k[0]
@@ -480,7 +504,7 @@ class DataLoader:
             # merge seeds above the data into a much heavier neighbouring seed on the same theta level
             self.n_merged_top = 0
             if merge_top_ratio is not None:
-                self.n_merged_top = self.merge_top_neighbours(zam_grid, mass_grid, top_grid, merge_top_ratio)
+                self.n_merged_top = self.merge_top_neighbours(zam_grid, mass_grid, top_grid, merge_top_ratio, q_grid=q_grid)
 
             # Define vectorised seeds, masses and normalised masses to be used in OT routine
             idx = ~np.isnan(zam_grid)
@@ -490,12 +514,15 @@ class DataLoader:
             y = np.vstack([zam,th]).T
             tmn = mass_grid[idx]
             is_top = top_grid[idx]
+            q_grid[top_grid] = np.nan # no PV above the data
+            q = q_grid[idx]
 
             # Assign variables to the class
             self.zam_grid = zam_grid
             self.th_grid = th_grid
             self.mass_grid = mass_grid
             self.top_grid = top_grid
+            self.q_grid = q_grid
         
         # Assign variables to the class
         self.smin = smin
@@ -503,6 +530,7 @@ class DataLoader:
         self.y = y
         self.tmn = tmn
         self.is_top = is_top # seeds representing the mass above the data (fictitious cells)
+        self.q = q # PV of each seed (and its Laguerre cell); NaN for the seeds above the data
 
         if np.any(tmn<0):
             raise ValueError('Some mass is negative after interpoltion and normalisation.')
@@ -573,7 +601,7 @@ class DataLoader:
         return rows[keep], cols[keep].astype(int), zam_top[keep], mass_top[keep]
 
     @staticmethod
-    def merge_top_neighbours(zam_grid, mass_grid, top_grid, ratio):
+    def merge_top_neighbours(zam_grid, mass_grid, top_grid, ratio, q_grid=None):
         '''Merge seeds above the data into a much heavier neighbouring seed on the same theta level.
         
         A seed above the data can land on an existing theta level directly next to that level's
@@ -583,7 +611,7 @@ class DataLoader:
         and the masses differ by more than the factor ratio, the smaller seed is merged into the
         larger: masses are summed and Z is the mass-weighted mean (so mass and total zonal angular
         momentum are conserved); theta is unchanged. The merged seed keeps the larger seed's
-        top_grid flag. Repeated until no pair qualifies. Modifies the arrays in place and returns
+        top_grid flag (and, if q_grid is given, its PV). Repeated until no pair qualifies. Modifies the arrays in place and returns
         the number of merges.
         '''
         n_merged = 0
@@ -606,6 +634,8 @@ class DataLoader:
                     zam_grid[small,c] = np.nan
                     mass_grid[small,c] = np.nan
                     top_grid[small,c] = False
+                    if q_grid is not None:
+                        q_grid[small,c] = np.nan
                     n_merged += 1
                     merged = True
                     break # rows of this column changed: rescan
