@@ -28,6 +28,7 @@ from matplotlib.ticker import FixedLocator, NullLocator, FixedFormatter
 from paths import EXPS, mlm_path, fig_path, journal_style, label_panels
 
 journal_style()
+CONTOUR_LW = .3                                              # line width of all contours
 DATE = '2001010000'
 P_BOT, P_TOP = 1030., 100.                                   # hPa
 P_TICKS = [1000, 850, 700, 500, 300, 200, 100]
@@ -64,8 +65,8 @@ for j, e in enumerate(EXPS):
     a = axs[0, j]; m = mlm[e]
     lat, p, th = pfield(m, 'potential_temperature_field')
     cf_th = a.contourf(lat, p, th, levels=TH_LEV, cmap='RdYlBu_r', norm=band_norm(TH_LEV, 'RdYlBu_r'))
-    a.contour(lat, p, th, levels=np.arange(260., 400.1, 10.), colors='k', linewidths=.4)
-    cz = a.contour(lat, p, pfield(m, 'zonal_angular_momentum')[2], levels=Z_LEV, colors='k', linewidths=.6,
+    a.contour(lat, p, th, levels=np.arange(260., 400.1, 10.), colors='k', linewidths=CONTOUR_LW)
+    cz = a.contour(lat, p, pfield(m, 'zonal_angular_momentum')[2], levels=Z_LEV, colors='k', linewidths=CONTOUR_LW,
                    linestyles='--')
     a.clabel(cz, fontsize=6, fmt=lambda v: f'${v/1e9:.1f}$', inline_spacing=2)
 
@@ -81,9 +82,9 @@ for j, e in enumerate(EXPS):
     lat, p, u = pfield(m, 'zonal_wind')
     cf_u = a.contourf(lat, p, u, levels=U_LEV, cmap=u_cmap, norm=BoundaryNorm(U_LEV, u_cmap.N))
     ulev = [v for v in np.arange(5*np.floor(u_lo/5), u_hi + 1e-6, 5.) if v != 0]
-    cu = a.contour(lat, p, u, levels=ulev, colors='k', linewidths=.4,
+    cu = a.contour(lat, p, u, levels=ulev, colors='k', linewidths=CONTOUR_LW,
                    linestyles=['--' if v < 0 else '-' for v in ulev])
-    cp = a.contour(lat, p, pfield(m, 'geopotential')[2], levels=PHI_LEV, colors='0.2', linewidths=.6,
+    cp = a.contour(lat, p, pfield(m, 'geopotential')[2], levels=PHI_LEV, colors='0.2', linewidths=CONTOUR_LW,
                    linestyles=':')
     a.clabel(cp, fontsize=6, fmt=lambda v: f'${v/1e4:.0f}$', inline_spacing=2)
 
@@ -104,11 +105,11 @@ for j, e in enumerate(EXPS):
     lat, th, r = thfield(m, 'isentropic_density')
     a = axs[2, j]
     cf_r = a.contourf(lat, th, r, levels=R_LEV, cmap='YlGnBu', norm=band_norm(R_LEV, 'YlGnBu'), extend='both')
-    a.contour(lat, th, r, levels=R_LEV, colors='k', linewidths=.3)
+    a.contour(lat, th, r, levels=R_LEV, colors='k', linewidths=CONTOUR_LW)
     lat, th, q = thfield(m, 'isentropic_ertel_potential_vorticity', 1e6)
     a = axs[3, j]
     cf_q = a.contourf(lat, th, q, levels=Q_LEV, cmap='YlOrRd', norm=band_norm(Q_LEV, 'YlOrRd'), extend='max')
-    a.contour(lat, th, q, levels=Q_LEV[1:], colors='k', linewidths=.3)
+    a.contour(lat, th, q, levels=Q_LEV[1:], colors='k', linewidths=CONTOUR_LW)
 for i in (2, 3):
     axs[i, 0].set_ylim(*TH_LIM)
     axs[i, 0].set_ylabel(r'$\theta\,[\mathrm{K}]$')
