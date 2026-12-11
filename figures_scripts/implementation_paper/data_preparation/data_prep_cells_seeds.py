@@ -18,7 +18,7 @@ Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10
 Data: <DATA_DIR>/integrals_dth<DTH>/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
 a few minutes; their cells are cached in <repository>/output/implementation_paper/data_preparation (--resolve to redo).
 Usage: python data_prep_cells_seeds.py [--resolve] [--dth=K] [--skip=N --z_stride=M]
-  --dth=K: theta spacing of the integrals (default 4; 2 also available)
+  --dth=K: theta spacing of the integrals (default 4; 2 and 8 also available, 8 K from 248 to 400 K)
   --skip=N: interpolation onto every N-th latitude node (default 5, about 50 Z levels); e.g. --skip=10 halves the
             resolution in Z (about 25 Z levels).
   --z_stride=M: in (d), plot every M-th Z level (default 2; e.g. 1 with --skip=10).
