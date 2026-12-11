@@ -6,11 +6,11 @@ so this is exact), northern hemisphere.
   (a, b) without interpolation (atmosphere_bgs.DataLoader(interpolate_onto_grid=False)): one seed per PV bin and theta
          level, with the PV level of its bin, and no seeds above the data (the domain is cut at the mean pressure
          on the top theta level);
-  (c, d) with interpolation (interpolate_onto_grid=True, skip=5, pmin = 65 hPa): mass interpolated onto about 50 nodes
+  (c, d) with interpolation (interpolate_onto_grid=True, skip=5, pmin = 50 hPa): mass interpolated onto about 50 nodes
          in pseudo-s per level, with the PV levels interpolated to the seeds, and a row of seeds above the data
          (grey: they have no PV).
 The PV of a cell is the PV of its seed (DataLoader.q), Ertel PV in PVU.
-The pressure axis of the cells is logarithmic (1050 to 60 hPa).
+The pressure axis of the cells is logarithmic (1050 to 50 hPa).
 
 Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10 pt, panel labels (a)-(d).
 
@@ -40,15 +40,15 @@ journal_style()
 EXP, DATE = 'lc1', '2001010000'
 BIN_STRIDE = 4                                   # keep every 4th of the 40 PV contours -> 10 bins
 SKIP = 5                                         # interpolation nodes: every 5th of the 256 NH latitudes
-P_MIN_INTERP = 6500.                             # Pa; top of the domain in the interpolated solve
+P_MIN_INTERP = 5000.                             # Pa; top of the domain in the interpolated solve
 CACHE_DIR = os.path.join(REPO, 'output', 'implementation_paper', 'data_preparation')
 FIG_DIR = os.path.join(REPO, 'figures', 'implementation_paper', 'data_preparation')
 Q_LEV = np.array([0, 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 15, 20.])   # PVU, as in the 8-panel MLM figure
 CMAP = plt.get_cmap('YlOrRd')
 TOP_COLOUR = '0.82'                              # cells/seeds above the data
 EDGE_LW = .15
-P_BOT, P_TOP = 1050., 60.                        # hPa; log-p axis of the cells
-P_TICKS = [1000, 700, 500, 300, 200, 100]
+P_BOT, P_TOP = 1050., 50.                        # hPa; log-p axis of the cells
+P_TICKS = [1000, 700, 500, 300, 200, 100, 50]
 
 
 def densify(poly, n=12):
