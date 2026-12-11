@@ -1,6 +1,6 @@
 '''
 Data preparation for the OT solve: the Laguerre cells in (s, p) and the seeds in (Z, theta), coloured by PV, without
-and with interpolation of the mass integrals. The state is LC1 at Day 0 on theta levels every 2 K, with the mass
+and with interpolation of the mass integrals. The state is LC1 at Day 0 on theta levels every 4 K (--dth), with the mass
 integrals reduced to 10 equal-mass PV bins per level (every 4th of the 40 PV contours; the integrals are cumulative,
 so this is exact), northern hemisphere.
   (a, b) without interpolation (atmosphere_bgs.DataLoader(interpolate_onto_grid=False)): one seed per PV bin and theta
@@ -15,14 +15,15 @@ The pressure axis of the cells is logarithmic (1050 to 50 hPa).
 
 Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10 pt, panel labels (a)-(d).
 
-Data: <DATA_DIR>/integrals_dth2/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
+Data: <DATA_DIR>/integrals_dth<DTH>/mass_circ_lc1_2001010000.nc (see ../lifecycles/paths.py). The two OT solves take
 a few minutes; their cells are cached in <repository>/output/implementation_paper/data_preparation (--resolve to redo).
-Usage: python data_prep_cells_seeds.py [--resolve] [--skip=N --z_stride=M]
+Usage: python data_prep_cells_seeds.py [--resolve] [--dth=K] [--skip=N --z_stride=M]
+  --dth=K: theta spacing of the integrals (default 4; 2 also available)
   --skip=N: interpolation onto every N-th latitude node (default 5, about 50 Z levels); e.g. --skip=10 halves the
             resolution in Z (about 25 Z levels).
   --z_stride=M: in (d), plot every M-th Z level (default 2; e.g. 1 with --skip=10).
-Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds[_skip<N>].{pdf,png}
-        (the suffix only if --skip is not 5)
+Output: <repository>/figures/implementation_paper/data_preparation/data_prep_cells_seeds[_dth<K>][_skip<N>].{pdf,png}
+        (suffixes _dth<K> if --dth is not 4, _skip<N> if --skip is not 5)
 '''
 import os
 import sys
@@ -47,7 +48,8 @@ BIN_STRIDE = 4                                   # keep every 4th of the 40 PV c
 _flag = lambda name, default: int(next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith(name + '=')), default))
 SKIP = _flag('--skip', 5)                        # interpolation nodes: every SKIP-th of the 256 NH latitudes
 Z_STRIDE = _flag('--z_stride', 2)                # seeds plotted in (d): every Z_STRIDE-th Z level
-TAG = '' if SKIP == 5 else f'_skip{SKIP}'
+DTH = _flag('--dth', 4)                          # theta spacing [K] of the integrals (integrals_dth<DTH>)
+TAG = ('' if DTH == 4 else f'_dth{DTH}') + ('' if SKIP == 5 else f'_skip{SKIP}')
 P_MIN_INTERP = 5000.                             # Pa; top of the domain in the interpolated solve
 CACHE_DIR = os.path.join(REPO, 'output', 'implementation_paper', 'data_preparation')
 FIG_DIR = os.path.join(REPO, 'figures', 'implementation_paper', 'data_preparation')
@@ -74,7 +76,7 @@ def northern_half(full):
 
 
 def data_loader(interpolate):
-    full = xr.load_dataset(os.path.join(DATA_DIR, 'integrals_dth2', f'mass_circ_{EXP}_{DATE}.nc'))
+    full = xr.load_dataset(os.path.join(DATA_DIR, f'integrals_dth{DTH}', f'mass_circ_{EXP}_{DATE}.nc'))
     full = full.isel(pvlev=np.where(full.pvlev.values % BIN_STRIDE == 0)[0])
     if interpolate:
         return atmosphere_bgs.DataLoader(ds_integrals=northern_half(full), pmin=P_MIN_INTERP, interpolate_onto_grid=True,
@@ -114,7 +116,7 @@ def cells(interpolate):
 
 
 def load(interpolate, resolve):
-    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_{"interp" + TAG if interpolate else "raw"}.pkl')
+    path = os.path.join(CACHE_DIR, f'cells_{EXP}_{DATE}_dth{DTH}_{f"interp_skip{SKIP}" if interpolate else "raw"}.pkl')
     if resolve or not os.path.isfile(path):
         c = cells(interpolate)
         os.makedirs(CACHE_DIR, exist_ok=True)
