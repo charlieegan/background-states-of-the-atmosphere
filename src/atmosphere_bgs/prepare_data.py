@@ -529,7 +529,11 @@ class DataLoader:
         thlev[0] + (thlev[0]-thlev[1])), one per row with data. For each row i with data, let k
         be the highest theta level with mass in that row. The top seed's cell in s is the row's
         cell on level k, clipped so that the cells of successive rows are contiguous and do not
-        overlap; together they cover s from the most equatorward cell to the pole. Its mass is
+        overlap; together they cover s from the equator (s = 0) to the pole: the most equatorward
+        top cell is extended down to s = 0, since no data cell may reach the equator (where
+        every theta level has equatorial easterlies, the circulation enclosed by the whole
+        hemisphere is below the planetary value and the cells in pseudo-s stop short of s = 0;
+        the air above the data over that strip would otherwise be lost). Its mass is
         the area between the zonal-mean pressure on the top theta surface (pzon) and pmin over
         that cell (trapezium rule), and its zonal angular momentum is taken at the cell midpoint.
         For rows where k is the top level this reproduces the top level's own cells.
@@ -558,6 +562,8 @@ class DataLoader:
             edge = lo
 
         rows, cols, s_hi, s_lo = (np.array(x) for x in (rows, cols, s_hi, s_lo))
+        if len(s_lo) > 0:
+            s_lo[-1] = 0. # the most equatorward top cell reaches the equator
         p_hi = np.interp(s_hi,sgrid,ptop)
         p_lo = np.interp(s_lo,sgrid,ptop)
         mass_top = (s_hi - s_lo)*((p_hi - self.pmin) + (p_lo - self.pmin))/2
