@@ -9,7 +9,7 @@ every 1 K, against latitude:
   (g, h) potential vorticity q (colour and contours, PVU), against potential temperature. This is the MLM's
          isentropic_ertel_potential_vorticity: Ertel PV below the Lait reference theta and Lait-modified PV above it.
 Pressure axes are logarithmic (1030 to 100 hPa); the thin black line is the MLM surface pressure. Each row has one
-colour scale for both life cycles. Note: the MLM files label isentropic_density 'kg m-3'; its units are kg m^-2 K^-1.
+colour scale for both life cycles.
 
 Formatted for a journal: full text width (6.7 in), Computer Modern serif at 8-10 pt, panel labels (a)-(h).
 
