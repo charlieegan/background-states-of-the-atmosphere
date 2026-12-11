@@ -8,7 +8,8 @@ so this is exact), northern hemisphere.
          on the top theta level);
   (c, d) with interpolation (interpolate_onto_grid=True, skip=5, pmin = 50 hPa): mass interpolated onto about 50 nodes
          in pseudo-s per level, with the PV levels interpolated to the seeds, and a row of seeds above the data
-         (grey: they have no PV).
+         (grey: they have no PV). In (d) only every other Z level and theta level of the seeds is plotted, plus all
+         surface seeds (see seeds_shown).
 The PV of a cell is the PV of its seed (DataLoader.q), Ertel PV in PVU.
 The pressure axis of the cells is logarithmic (1050 to 50 hPa).
 
@@ -65,14 +66,36 @@ def northern_half(full):
     return full.isel(pvlev=np.where(pv >= 0)[0], latitude=np.where(lat >= 0)[0]).sortby('latitude', ascending=False)
 
 
-def cells(interpolate):
-    '''Solve the OT problem and return the cells (polygons in (s, p [Pa])), seeds, seed PV and domain.'''
+def data_loader(interpolate):
     full = xr.load_dataset(os.path.join(DATA_DIR, 'integrals_dth2', f'mass_circ_{EXP}_{DATE}.nc'))
     full = full.isel(pvlev=np.where(full.pvlev.values % BIN_STRIDE == 0)[0])
     if interpolate:
-        dl = atmosphere_bgs.DataLoader(ds_integrals=northern_half(full), pmin=P_MIN_INTERP, interpolate_onto_grid=True, skip=SKIP)
-    else:
-        dl = atmosphere_bgs.DataLoader(ds_integrals=northern_half(full), interpolate_onto_grid=False)
+        return atmosphere_bgs.DataLoader(ds_integrals=northern_half(full), pmin=P_MIN_INTERP, interpolate_onto_grid=True,
+                                         skip=SKIP)
+    return atmosphere_bgs.DataLoader(ds_integrals=northern_half(full), interpolate_onto_grid=False)
+
+
+def seeds_shown(interpolate, y):
+    '''Seeds plotted in (Z, theta). With interpolation, for visibility: every other Z level (grid row, from the pole)
+    and every other theta level (from the top data level), plus all surface seeds (the lowest seed of each Z level)
+    and the seeds above the data on the kept Z levels. Without interpolation, all seeds.'''
+    if not interpolate:
+        return np.ones(len(y), dtype=bool)
+    dl = data_loader(True)
+    if not np.array_equal(np.asarray(dl.y), y):
+        raise RuntimeError('cached seeds differ from the DataLoader; rerun with --resolve')
+    row, col = np.nonzero(~np.isnan(dl.zam_grid))          # same order as dl.y
+    top = np.asarray(dl.is_top)
+    surface = np.zeros(len(y), dtype=bool)
+    for r in np.unique(row[~top]):
+        i = np.where((row == r) & ~top)[0]
+        surface[i[np.argmax(col[i])]] = True                # columns run from high to low theta
+    return ((row % 2 == 0) & ((col % 2 == 1) | top)) | surface
+
+
+def cells(interpolate):
+    '''Solve the OT problem and return the cells (polygons in (s, p [Pa])), seeds, seed PV and domain.'''
+    dl = data_loader(interpolate)
     solv = atmosphere_bgs.OTSolver(dl)
     solv.ot_tol = 1e-4
     solv.get_bgs(verbose=False, max_its=500)
@@ -109,6 +132,7 @@ z_max = max(c['y'][:, 0].max() for c in rows)/1e9*1.02
 for i, c in enumerate(rows):
     qpvu = c['q']*1e6
     top = c['is_top']
+    shown = seeds_shown(i == 1, c['y'])
     # (a, c) Laguerre cells in (s, p)
     a = axs[i, 0]
     polys = [densify(p/np.array([1., 100.])) for p in c['polys']]    # p in hPa
@@ -123,10 +147,11 @@ for i, c in enumerate(rows):
     a.set_ylabel(r'$p$ [hPa]')
     # (b, d) seeds in (Z, theta)
     b = axs[i, 1]
-    sc = b.scatter(c['y'][~top, 0]/1e9, c['y'][~top, 1], c=qpvu[~top], cmap=CMAP, norm=norm, s=3,
-                   edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
-    if top.any():
-        b.scatter(c['y'][top, 0]/1e9, c['y'][top, 1], s=3, facecolors=TOP_COLOUR, edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
+    d, t = shown & ~top, shown & top
+    b.scatter(c['y'][d, 0]/1e9, c['y'][d, 1], c=qpvu[d], cmap=CMAP, norm=norm, s=3,
+              edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
+    if t.any():
+        b.scatter(c['y'][t, 0]/1e9, c['y'][t, 1], s=3, facecolors=TOP_COLOUR, edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
     b.set_xlim(z_max, 0)
     b.set_ylim(*th_lim)
     b.set_ylabel(r'$\theta$ [K]')
