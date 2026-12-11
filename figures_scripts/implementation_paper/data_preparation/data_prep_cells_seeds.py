@@ -124,9 +124,9 @@ for i, c in enumerate(rows):
     # (b, d) seeds in (Z, theta)
     b = axs[i, 1]
     sc = b.scatter(c['y'][~top, 0]/1e9, c['y'][~top, 1], c=qpvu[~top], cmap=CMAP, norm=norm, s=3,
-                   edgecolors='0.3', linewidths=.12)
+                   edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
     if top.any():
-        b.scatter(c['y'][top, 0]/1e9, c['y'][top, 1], s=3, facecolors=TOP_COLOUR, edgecolors='0.3', linewidths=.12)
+        b.scatter(c['y'][top, 0]/1e9, c['y'][top, 1], s=3, facecolors=TOP_COLOUR, edgecolors=[EDGE_COLOUR], linewidths=EDGE_LW)
     b.set_xlim(z_max, 0)
     b.set_ylim(*th_lim)
     b.set_ylabel(r'$\theta$ [K]')
