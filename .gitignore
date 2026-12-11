@@ -48,5 +48,9 @@ experiments/
 
 # Local run output, figures and figure scripts
 figures/
-figures_scripts/
+figures_scripts/*
+!figures_scripts/implementation_paper/
+figures_scripts/implementation_paper/*
+!figures_scripts/implementation_paper/lifecycles/
+figures_scripts/implementation_paper/lifecycles/__pycache__/
 output/
