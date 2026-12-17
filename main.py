@@ -46,7 +46,7 @@ for exp_type, date, time in zip(exp_types,dates,times):
     thlevs = input_data.thlevs
     pvmaxth = input_data.data_dict['pvmaxth']   # previously 'MAX PV ON THETA LEVELS'
             
-    mlm = atmosphere_bgs.PostProcessor(solv,bscirc,pvlevs,thlevs,pvmaxth,eps=eps,nb_type='Lag_cell_8',res=res)
+    mlm = atmosphere_bgs.PostProcessor(solv,bscirc,pvlevs,thlevs,pvmaxth,res=res)
 
     # 4. Put gridded data into an xarray Dataset
     print('Saving gridded data in netCDF format')

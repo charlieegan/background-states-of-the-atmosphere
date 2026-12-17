@@ -207,6 +207,12 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
                     _get_data(data_dict.get("ld_seeds"), shape=(n_duals-1, 2))[:,1],
                     {"units": "K"}
                 ),
+        "ld_eps": (
+                    ("ld_seed_index",),
+                    _get_data(data_dict.get("ld_eps"), shape=(n_duals-1,)),
+                    {"units": "dimensionless",
+                     "long_name": "smoothing parameter of each seed (softmax temperature / (g H))"}
+                ),
         "ld_slims": (
             ("ld_lim_index",),
             _get_data(data_dict.get("ld_slims"), shape=(2,)),
@@ -314,6 +320,7 @@ def get_mlm_data_dict(mlm):
     ## Seeds and weights for Laguerre diagram
     data_dict['ld_seeds'] = mlm.ld.ys
     data_dict['ld_duals'] = mlm.ld.duals
+    data_dict['ld_eps'] = np.broadcast_to(np.asarray(mlm.eps, dtype=float), (len(mlm.ld.ys),)).copy()
     
     return data_dict
 

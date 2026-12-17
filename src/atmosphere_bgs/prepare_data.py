@@ -8,8 +8,12 @@ from atmosphere_bgs import physical_params as _physical_params
 
 class DataLoader:
     
-    def __init__(self,path=None,ds_integrals=None,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None,merge_top_ratio=100.,physical_params=None):
+    def __init__(self,path=None,ds_integrals=None,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None,merge_top_ratio=100.,physical_params=None,low_level_cap_lat=89.):
         '''
+        low_level_cap_lat - latitude (degrees) of the polar cap used to treat the lowest theta levels. A level
+              whose area above the lower boundary is smaller than the cap poleward of low_level_cap_lat, and
+              every level below it, is removed and its mass put in a new seed at the polar Z on the lowest
+              kept level, which then owns the pole (see get_target_measure). 90 removes no levels.
         physical_params - dictionary of physical constants (see atmosphere_bgs.physical_params).
                           If None, the one stored in the integrals' attributes is used, or else
                           the defaults. If given and the integrals also store one, the two must
@@ -142,12 +146,13 @@ class DataLoader:
         self.pmin = pmin
         
         # get target measure
-        self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param,merge_top_ratio=merge_top_ratio)
+        self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param,merge_top_ratio=merge_top_ratio,
+                                low_level_cap_lat=low_level_cap_lat)
         
         # record whether or not interpolation has been used
         self.interpolate_onto_grid = interpolate_onto_grid
             
-    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None,merge_top_ratio=100.):
+    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None,merge_top_ratio=100.,low_level_cap_lat=89.):
         
         '''Function that defines target measure to be used in the OT problem. 
         
@@ -189,6 +194,16 @@ class DataLoader:
         merge_top_ratio times its mass (or less than 1/merge_top_ratio) is merged with it, see
         merge_top_neighbours (merge_top_ratio=None disables this).
         
+        The lowest theta levels can cover only a small area around the pole (very cold air over a few grid
+        points). Such levels give a cap of very cold seeds at the pole, which the smoothing cannot represent.
+        A level is removed if its area above the lower boundary (the outermost contour of bsarea) is smaller
+        than the polar cap poleward of low_level_cap_lat, (1 - sin(low_level_cap_lat))/2 of the sphere, and
+        so is every level below it. Their mass is put in one new seed on the lowest kept theta level, at the
+        smallest Z of the data seeds (the polar row), appended after the gridded seeds, so that this level
+        owns the pole. smax is then set by that Z. The seed is described in polar_seed (index, theta, Z,
+        mass, and the removed levels); the OT solver initialises its dual from the seed at the same Z on the
+        level above. Only with interpolate_onto_grid.
+
         If mass is not interpolated then point masses are defined directly from
         input data by differencing cumulative mass integrals to get masses and
         by differencing and rescaling circulation integrals to get zonal angular
@@ -269,8 +284,28 @@ class DataLoader:
                                  [thlev[-1] + 0.5*(thlev[-1]-thlev[-2])]))
         dth = np.absolute(np.diff(thlevh))
 
-        # keep only theta levels that have some mass and circulation
+        # Lowest levels covering less than the polar cap poleward of low_level_cap_lat (see the docstring): removed,
+        # and their mass kept for a new polar seed on the lowest kept level
+        self.polar_seed = None
+        merged_mass, merged_levels = 0., np.array([])
+        bsarea = self.data_dict.get('bsarea', self.data_dict.get('AREA INTEGRALS IN PV-THETA COORDINATES'))
+        if bsarea is not None and interpolate_onto_grid and low_level_cap_lat is not None and low_level_cap_lat < 90:
+            bsarea = np.asarray(bsarea, dtype=float)
+            if self.mode == 'legacy':
+                bsarea = np.reshape(bsarea, (nthlev, npvlev)).T
+            cap = 0.5*(1 - np.sin(np.deg2rad(low_level_cap_lat)))
+            has_mass = (bsmass[0] > 0)*(bscirc[0] > 0)
+            small = has_mass & (bsarea[0] < cap)
+            if small.any():
+                th_cut = np.max(thlev[small])
+                rm = has_mass & (thlev <= th_cut)
+                merged_mass = float(np.sum(bsmass[0, rm]*eartharea*dth[rm]))
+                merged_levels = thlev[rm]
+
+        # keep only theta levels that have some mass and circulation (and are not merged into the polar seed)
         lev_idx = (bsmass[0] > 0)*(bscirc[0] > 0)
+        if len(merged_levels):
+            lev_idx = lev_idx*(thlev > np.max(merged_levels))
         bscirc = bscirc[:,lev_idx]
         bsmass = bsmass[:,lev_idx]
         thlev = thlev[lev_idx]
@@ -483,6 +518,10 @@ class DataLoader:
             # corresponding to minimal zonal angular momentum on lowest theta level
             idx = ~np.isnan(zam_grid[:,-1])
             zmin = np.min(zam_grid[idx,-1])
+            if merged_mass > 0:
+                # the new polar seed (lowest kept level, smallest Z of the data seeds) sets smax
+                z_polar = np.nanmin(zam_grid[:,1:])
+                zmin = min(zmin, z_polar)
             smax = np.sqrt(1-zmin/Omega/a**2)
             
             # Define smin so that areas in (s,p) excluded at pole and equator are the same
@@ -516,6 +555,18 @@ class DataLoader:
             is_top = top_grid[idx]
             q_grid[top_grid] = np.nan # no PV above the data
             q = q_grid[idx]
+
+            # New polar seed holding the mass of the removed lowest levels (appended after the gridded seeds)
+            if merged_mass > 0:
+                m_polar = merged_mass*g/(eartharea/2)*(smax - smin)
+                th_polar = thlev[-1]
+                q_col = q_grid[~np.isnan(q_grid[:,-1]), -1]
+                y = np.vstack([y, [[z_polar, th_polar]]])
+                tmn = np.append(tmn, m_polar)
+                is_top = np.append(is_top, False)
+                q = np.append(q, np.max(q_col) if len(q_col) else np.nan)
+                self.polar_seed = dict(index=len(tmn) - 1, theta=float(th_polar), Z=float(z_polar),
+                                       mass=float(m_polar), merged_levels=merged_levels)
 
             # Assign variables to the class
             self.zam_grid = zam_grid

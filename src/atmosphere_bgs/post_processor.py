@@ -5,22 +5,39 @@ from scipy import optimize
 from scipy.special import softmax
 from scipy import sparse
 from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import gaussian_filter
 
 from atmosphere_bgs import physical_params
 
 class PostProcessor:
-    def __init__(self,solv,bscirc,pvlevs,thlevs,pvmaxth,\
-                 res=[180,180],eps=5e-3,nb_threshold=None,nbs=None,nb_type='Lag_cell_8',n_nb_th_levs=None,\
-                 conserve_surface_mass=True,verbose=False):
+    def __init__(self,solv,bscirc,pvlevs,thlevs,pvmaxth,res=[180,180],eps_k=2.,eps_quantile=90.,eps_pmin=2e4,
+                 nb_T=10.,ghost_max=30,debias_scale=1.5,verbose=False):
         '''
-        conserve_surface_mass - if True, add a constant to the smooth geopotential Phi_eps so that the
-                                smooth surface pressure (its zero level set) encloses the same mass as
-                                the Laguerre diagram. The smooth geopotential is a softmax-weighted
-                                average of the cell geopotentials, which lies below the exact one (their
-                                maximum) by O(eps*g*H), so without this the smooth surface pressure is
-                                biased low (by ~3 hPa for eps = 5e-3).
+        Smooth the discrete (Laguerre) solution of the OT solver. The geopotential is the softmax of the seed
+        scores S_j = psi_j - c(x, y_j) with temperature eps*g*H; Z and theta follow from gradient-wind and
+        hydrostatic balance with it. See docs/post_processing_smoothing.md.
+
+        res - [n_lat, n_h] grid in (latitude, pseudo-height) on which the smooth fields are computed.
+        eps_k, eps_quantile, eps_pmin - the smoothing parameter is chosen from the discrete solution,
+              eps = 2 eps_k^2 Q(Delta)/(g H), where Delta = max(Delta_h, Delta_v) is the per-seed
+              nearest-neighbour score gap (neighbour_score_gaps) and Q its eps_quantile-th percentile over the
+              genuine cells with centroid pressure >= eps_pmin. eps_k is the kernel width in seed spacings:
+              a neighbour m spacings away gets weight exp(-m^2/(2 eps_k^2)) relative to the cell itself.
+        nb_T - the neighbourhood of cell i is every seed, real or ghost, whose score deficit
+              d_j = max_k S_k - S_j is below nb_T*eps*g*H at one or more of the vertices and the centroid of
+              cell i, i.e. whose softmax weight there is more than exp(-nb_T) of the largest weight
+              (neighbourhoods.py, built with an exact pruning bound).
+        ghost_max - most ghost seeds per surface cell. Ghost seeds are fictitious seeds below the lower surface
+              that enter only the softmax (no mass, not in the OT problem or the Laguerre diagram), so that
+              the kernel is two-sided at the ground rather than averaging only over the warmer seeds above
+              (see make_ghost_seeds).
+        debias_scale - width, in units of the kernel's continuum widths, of the filter that separates the
+              large-scale part of the smoothing bias of the geopotential, which is removed (see _debias).
+
+        The smooth geopotential is shifted by a constant so that the smooth surface pressure (its zero level
+        set) encloses the same mass as the Laguerre diagram (get_smooth_lower_surface_pressure).
         '''
-        
+
         self.ld = solv.ld
         self.pp = solv.pp
         self.physical_params = getattr(solv, 'physical_params', None)
@@ -29,20 +46,26 @@ class PostProcessor:
         self.sp = solv.sp
         self.is_top = getattr(solv, 'is_top', None) # seeds above the data (fictitious cells)
 
-        self.eps = eps
-        self.nb_type = nb_type
-        if nb_threshold is not None:
-            self.nb_threshold = nb_threshold
+        self.nb_T = nb_T
         self.res = res
-        self.conserve_surface_mass = conserve_surface_mass
-        
+        self.debias_scale = debias_scale
+
         self.g = self.physical_params['g'] # gravitational acceleration
         self.H = self.physical_params['H'] # scale height of the pseudo-height -H*log(p/p00)
-        
+
+        # Smoothing parameter, from the discrete solution
+        self.eps = self.resolve_eps(k=eps_k, quantile=eps_quantile, pmin=eps_pmin, verbose=verbose)
+
+        # Seeds used in the softmax: the Laguerre seeds and the ghost seeds below the surface
+        self._ys_ext = np.asarray(self.ld.ys)
+        self._psi_ext = np.asarray(self.ld.duals)[:-1]
+        self._ghost_parent = np.zeros(0, dtype=int)
+        self.make_ghost_seeds(ghost_max=ghost_max, verbose=verbose)
+
         # Smooth geopotential and obtain Z and theta from balance relations
         if verbose:
             print('Obtaining smooth fields')
-        self.apply_smoothing(eps=eps,nb_threshold=nb_threshold,nbs=nbs,nb_type=nb_type,n_nb_th_levs=n_nb_th_levs,verbose=verbose);
+        self.apply_smoothing(verbose=verbose)
         
         # Define smooth u from smooth Z
         self.u_eps = self.get_u(self.Z_eps,self.sg)
@@ -55,7 +78,7 @@ class PostProcessor:
         # Get smooth surface variables
         if verbose:
             print('Obtaining smooth lower surface variables')
-        self.get_smooth_lower_surface_vars(eps=eps)
+        self.get_smooth_lower_surface_vars()
         
         # Push to isentropic coordinates
         self.bscirc = bscirc
@@ -93,6 +116,11 @@ class PostProcessor:
                     split_val = np.flip(val_to_split*np.arange(1,len(block)+1)/len(block))
                     x[block-1] = x[block-1] - split_val
         
+        # Adjacent flat blocks can leave ties; as a last resort, separate them by a tiny ramp
+        if np.any(np.diff(x) <= 0):
+            span = max(x[-1] - x[0], 1.)
+            x = np.maximum.accumulate(x) + 1e-9*span*np.arange(len(x))
+        
         return x
         
     def get_u(self,Z,s):
@@ -126,42 +154,317 @@ class PostProcessor:
         C = 1. / (6 * A) * np.sum((p[1:] + p[:-1]) * (x0 * y1 - x1 * y0)[:,None], axis=0)
         return C
 
-    def get_smoothing_neighbourhoods(self,threshold=1e-5,eps=1e-3):
-        '''Define neighbourhoods for which to compute the SoftMax weights for each Laguerre cell
-        For each Laguerre cell index i, the geopotential kernels 
-        
-            k_ij = (psi_j - c((s_i,p_i),(Z_j,th_j)))/eps/g/H
-        
-        are computed for each Laguerre cell index j. The i-th neighbourhood is defined to
-        contain all indices j for which
-        
-            exp(k_ij)/exp(k_ii) > threshold.
-        
-        In other words, index j then has a relatively large contribution to the SoftMax
-        at the centroid of cell i.
+    def _genuine_mask(self):
+        '''True for the seeds that are not fictitious top seeds (mass above the data). If these are
+        not flagged by the input data, they are assumed to be the seeds with the largest theta.'''
+        th = self.ld.ys[:,1]
+        n = len(th)
+        if self.is_top is not None and len(self.is_top) == n:
+            return ~np.asarray(self.is_top, dtype=bool)
+        return th < np.max(th)
+
+    def _cell_centroids(self):
+        '''Centroids (s, p) of the Laguerre cells; NaN for cells with fewer than three vertices.'''
+        if getattr(self, '_centroids', None) is None:
+            cen = np.nan*np.zeros((len(self.ld.ys), 2))
+            for i in range(len(self.ld.ys)):
+                poly = np.asarray(self.ld.get_poly(i))
+                if len(poly) >= 3:
+                    cen[i] = self.centroid(poly)
+            self._centroids = cen
+        return self._centroids
+
+    def _lag_edges(self):
+        '''Pairs (i, j), i < j, of Laguerre cells that share an edge (boundary edges excluded).'''
+        n = len(self.ld.ys)
+        e = np.array([[ed.pi - 6, ed.pj - 6] for ed in self.ld.edglist]) # six boundary indices
+        e = e[(e >= 0).all(1) & (e < n).all(1)]
+        e = np.unique(np.sort(e, axis=1), axis=0)
+        return e[e[:,0] != e[:,1]]
+
+    def _surface_cells(self):
+        '''True for the cells that touch the free lower surface (an edge with index >= n, as for i_lower in apply_smoothing).'''
+        n = len(self.ld.ys)
+        e = np.array([[ed.pi - 6, ed.pj - 6] for ed in self.ld.edglist])
+        on = np.zeros(n, dtype=bool)
+        for a_, b_ in ((0, 1), (1, 0)):
+            m = (e[:, b_] >= n) & (e[:, a_] >= 0) & (e[:, a_] < n)
+            on[e[m, a_]] = True
+        return on
+
+    def neighbour_score_gaps(self):
+        '''Nearest-neighbour score gaps of the Laguerre solution. For cells i and j sharing an edge,
+
+            Delta_ij = S_i(x_i) - S_j(x_i),  S_j(x) = psi_j - c(x, y_j),  x_i = centroid of cell i,
+
+        is how much worse seed j scores than seed i at the centre of cell i (>= 0). It is the discrete
+        version of the curvature of the dual: Delta ~ A dy^2/2 for seed spacing dy, so that a softmax
+        with eps g H = 2 k^2 Delta has a Gaussian width of k seed spacings.
+
+        Returns per-seed arrays (Delta_h, Delta_v): the smallest gap to a neighbour on the same theta
+        level and on a different theta level (the smallest ignores diagonal neighbours). A seed with
+        no neighbour in one direction takes the gap of the other direction. Fictitious top seeds and
+        degenerate cells are NaN.
         '''
-        # Get centroids of Laguerre cells in (s,p)
+        pp = self.pp
         ld = self.ld
-        lag_polys = [ld.get_poly(i) for i in np.arange(len(ld.ys))]
-        centroids = np.array([self.centroid(p) for p in lag_polys])
-        
-        s = centroids[:,0]
-        p = centroids[:,1]
-        
-        # Evaluate all geopotential kernels at all centroids
-        Z = ld.ys[:,0]
-        th = ld.ys[:,1]
-        
+        Z, th = ld.ys[:,0], ld.ys[:,1]
         psi = ld.duals[:-1]
-        
-        costs = self.get_cost(np.ravel(s),np.ravel(p),Z,th)
-        kernels = (psi - costs)/eps/self.g/self.H
-        
-        # For each index i, find j for which the ratio exp(kernels[i,i])/exp(kernels[i,j])
-        # is greater than the given threshold
-        nbs = [np.where(kernels[i]-kernels[i,i] > np.log(threshold))[0] for i in np.arange(len(ld.ys))]
-        
-        return nbs
+        n = len(th)
+        cen = self._cell_centroids()
+        ok = self._genuine_mask() & np.isfinite(cen[:,0])
+
+        e = self._lag_edges()
+        e = e[ok[e[:,0]] & ok[e[:,1]]]
+        i = np.concatenate([e[:,0], e[:,1]])  # cell whose centroid is used
+        j = np.concatenate([e[:,1], e[:,0]])  # competing neighbour
+
+        def score(x_idx, y_idx):
+            s, p = cen[x_idx,0], cen[x_idx,1]
+            c = np.sqrt(1 - s**2)
+            cost = .5*(Z[y_idx]/pp.a/c - pp.Omega*pp.a*c)**2 + pp.cp*th[y_idx]*(p/pp.p00)**pp.kappa
+            return psi[y_idx] - cost
+
+        gap = score(i, i) - score(i, j)
+        same = th[i] == th[j]
+        gap_h = np.full(n, np.inf)
+        gap_v = np.full(n, np.inf)
+        np.minimum.at(gap_h, i[same], gap[same])
+        np.minimum.at(gap_v, i[~same], gap[~same])
+        gap_h[np.isinf(gap_h)] = gap_v[np.isinf(gap_h)]
+        gap_v[np.isinf(gap_v)] = gap_h[np.isinf(gap_v)]
+        gap_h[~ok | np.isinf(gap_h)] = np.nan
+        gap_v[~ok | np.isinf(gap_v)] = np.nan
+        return gap_h, gap_v
+
+    def resolve_eps(self, k=2., quantile=90., pmin=None, verbose=False):
+        '''The smoothing parameter eps = 2 k^2 Q(Delta)/(g H) (see __init__). Sets self.eps_ref (the same value)
+        and self.eps_diagnostics (gaps and achieved kernel widths k_h, k_v in seed spacings).'''
+        gH = self.g*self.H
+        gap_h, gap_v = self.neighbour_score_gaps()
+        gap = np.fmax(gap_h, gap_v)
+        sel = np.isfinite(gap)
+        if pmin is not None:
+            sel &= self._cell_centroids()[:,1] >= pmin
+        eps = float(2*k**2*np.percentile(gap[sel], quantile)/gH)
+        self.eps_ref = eps
+        k_h = np.sqrt(eps*gH/(2*gap_h))
+        k_v = np.sqrt(eps*gH/(2*gap_v))
+        self.eps_diagnostics = dict(gap_h=gap_h, gap_v=gap_v, k_h=k_h, k_v=k_v,
+                                    k95=np.nanpercentile(np.fmax(k_h, k_v), 95))
+        if verbose:
+            print(f'eps = {eps:.3e}; achieved k_h, k_v medians {np.nanmedian(k_h):.2f}, {np.nanmedian(k_v):.2f}')
+        return eps
+
+    def _vertical_neighbour_above(self):
+        '''For each seed, the Laguerre neighbour with larger theta that is nearest in score at the
+        seed's cell centroid (the directly adjacent cell above, not a diagonal one); -1 if none.'''
+        pp = self.pp
+        Z, th = self.ld.ys[:,0], self.ld.ys[:,1]
+        psi = self.ld.duals[:-1]
+        n = len(th)
+        cen = self._cell_centroids()
+        e = self._lag_edges()
+        i = np.concatenate([e[:,0], e[:,1]])
+        j = np.concatenate([e[:,1], e[:,0]])
+        keep = (th[j] > th[i]) & np.isfinite(cen[i,0])
+        i, j = i[keep], j[keep]
+        s, p = cen[i,0], cen[i,1]
+        c = np.sqrt(1 - s**2)
+        score_j = psi[j] - (.5*(Z[j]/pp.a/c - pp.Omega*pp.a*c)**2 + pp.cp*th[j]*(p/pp.p00)**pp.kappa)
+        best = np.full(n, -1)
+        if len(i):
+            order = np.lexsort((score_j, i))     # by seed, then by score: take the last of each seed
+            i_s, j_s = i[order], j[order]
+            last = np.r_[i_s[1:] != i_s[:-1], True]
+            best[i_s[last]] = j_s[last]
+        return best
+
+    def _interface_Pi(self, i, j, s):
+        '''Pi = (p/p00)^kappa of the interface between the cells of seeds i and j (theta_i != theta_j) at
+        sin-latitude s, i.e. where their scores psi - c are equal.'''
+        pp = self.pp
+        Z, th = self.ld.ys[:,0], self.ld.ys[:,1]
+        psi = self.ld.duals[:-1]
+        c = np.sqrt(1 - s**2)
+        K = lambda k: .5*(Z[k]/pp.a/c - pp.Omega*pp.a*c)**2
+        return ((psi[i] - K(i)) - (psi[j] - K(j)))/(pp.cp*(th[i] - th[j]))
+
+    def make_ghost_seeds(self, ghost_max=30, verbose=False):
+        '''Fictitious seeds below the lower surface, used only in the softmax (reflection method).
+
+        For each cell c_0 = i on the lower surface, follow the chain of cells above it, c_1, c_2, ...
+        (_vertical_neighbour_above). At the latitude s_i of i's centroid, the interface between
+        c_{m-1} and c_m is at Pi_m^up (Pi = (p/p00)^kappa, where their scores are equal). Ghost m is
+        the mirror image of c_m about the centre of cell i:
+
+            Z = Z_i,  theta = 2 theta_i - theta_{c_m},  interface with ghost m-1 at Pi_m = 2 Pi_c - Pi_m^up,
+
+        with Pi_c the centroid of i, raised if needed so that Pi_1 is at least the bottom of cell i
+        (no ghost competes inside it). Equal Z makes the kinetic terms cancel, so equal scores at the
+        interfaces give psi_m = psi_{m-1} - c_p Pi_m (theta_{m-1} - theta_m). The column below the
+        ground then mirrors the column above (thicknesses and stratification), so that the kernel
+        is symmetric about cell i rather than one-sided. M = ceil(4 k_v) ghosts (achieved vertical
+        kernel width k_v of cell i, at least 2, at most ghost_max and the length of the chain).
+        '''
+        pp, g, H = self.pp, self.g, self.H
+        Z, th = self.ld.ys[:,0], self.ld.ys[:,1]
+        psi = self.ld.duals[:-1]
+        n = len(th)
+        cen = self._cell_centroids()
+        genuine = self._genuine_mask()
+        surf = np.where(self._surface_cells() & genuine & np.isfinite(cen[:,0]))[0]
+        up = self._vertical_neighbour_above()
+
+        gaps = getattr(self, 'eps_diagnostics', None)
+        gap_v = gaps['gap_v'] if (gaps is not None and 'gap_v' in gaps) else self.neighbour_score_gaps()[1]
+        k_v = np.sqrt(self.eps*g*H/(2*gap_v[surf]))
+        M = np.clip(np.ceil(4*np.nan_to_num(k_v, nan=2.)), 2, ghost_max).astype(int)
+
+        ys, ps, parent, n_used = [], [], [], []
+        for i, m_max in zip(surf, M):
+            s_i = cen[i,0]
+            Pi_c = (cen[i,1]/pp.p00)**pp.kappa
+            Pi_bot = (np.max(np.asarray(self.ld.get_poly(i))[:,1])/pp.p00)**pp.kappa
+            chain = [i]
+            while len(chain) <= m_max:
+                nxt = up[chain[-1]]
+                if nxt < 0 or not genuine[nxt] or nxt in chain:
+                    break
+                chain.append(nxt)
+            chain = np.array(chain)
+            if len(chain) < 2:
+                n_used.append(0)
+                continue
+            Pi_up = self._interface_Pi(chain[:-1], chain[1:], np.full(len(chain)-1, s_i))
+            Pi_c = max(Pi_c, .5*(Pi_bot + Pi_up[0]))
+            th_prev, psi_prev = th[i], psi[i]
+            for m in range(1, len(chain)):
+                th_m = 2*th[i] - th[chain[m]]
+                Pi_m = 2*Pi_c - Pi_up[m-1]
+                psi_prev = psi_prev - pp.cp*Pi_m*(th_prev - th_m)
+                th_prev = th_m
+                ys.append([Z[i], th_m]); ps.append(psi_prev); parent.append(i)
+            n_used.append(len(chain) - 1)
+
+        self._ys_ext = np.vstack([np.asarray(self.ld.ys), np.array(ys)])
+        self._psi_ext = np.concatenate([np.asarray(self.ld.duals)[:-1], np.array(ps)])
+        self._ghost_parent = np.array(parent, dtype=int)
+        self._ghosts_of = {}
+        for gidx, i in enumerate(parent):
+            self._ghosts_of.setdefault(i, []).append(n + gidx)
+        self.ghost_diagnostics = dict(surface_cells=surf, n_ghosts=np.array(n_used), n_wanted=M)
+        if verbose:
+            print(f'{len(ps)} ghost seeds below {len(surf)} surface cells')
+
+    def _debias(self, Phi, Z, th, r, sg, pg, lg, hg, owner, inside, nbs, verbose=False):
+        '''Remove the large-scale part of the smoothing bias of the geopotential.
+
+        With eh = eps g H, the smooth geopotential is Phi_eps = S_max - eh B, where S_max(x) is the
+        score of the cell containing x (the Laguerre geopotential) and B = <S_max - S>_w / eh the
+        mean score deficit of the softmax. For an untruncated two-dimensional Gaussian kernel B = 1
+        (equipartition), whatever its widths; B departs from 1 near boundaries (pole, equator, ground,
+        top), where the kernel is cut off, and those large-scale departures act on the balanced fields
+        like a spurious geopotential (e.g. u ~ (eh/(f a)) dB/dphi). The cell-scale part of B is the
+        smoothing itself and is kept. B is evaluated at the grid points inside genuine cells (S_max
+        over the same neighbourhood as the softmax, ghosts included) and filtered with a Gaussian (NaN-aware) of widths
+        debias_scale x (the continuum kernel widths sqrt(eh)/(2 Omega a sin 60deg) in latitude and
+        sqrt(eh)/N, N = 0.012 s-1, in pseudo-height), giving Bt, and
+
+            Phi' = Phi_eps + dPhi,  dPhi = eh (Bt - 1),
+            theta' = theta - (d dPhi/dp)/Pi',   Z'^2 = Z^2 - (a^2 cos^4/s) d dPhi/ds,
+            d theta'/dp = d theta/dp - d/dp[(d dPhi/dp)/Pi'],
+
+        (hydrostatic and gradient-wind balance with Phi'; Pi = cp (p/p00)^kappa). The derivatives of the correction
+        are exact for Bt as defined, the NaN-aware Gaussian filter num/den of B: num and den are filtered with
+        derivative-of-Gaussian kernels (gaussian_filter with order 1 and 2) and combined by the quotient rule, so no
+        finite differences are used. 'reflect' in latitude makes Bt even about the equator (the grid starts half
+        a spacing from it), so d Bt/d phi is odd there and the division by s in Z'^2 is well behaved. The grids
+        are kept for the surface.
+        '''
+        pp, g, H = self.pp, self.g, self.H
+        ld = self.ld
+        eh = float(self.eps)*g*H
+        Y = self._ys_ext
+        psi = self._psi_ext
+
+        # B on the grid, at points inside genuine cells
+        ok = inside & np.isfinite(Phi)
+        Smax = np.full(Phi.size, np.nan)
+        okf, of_, sf, pf = ok.ravel(), owner.ravel(), sg.ravel(), pg.ravel()
+        for i in np.unique(of_[okf]):
+            ig = np.where(okf & (of_ == i))[0]
+            sub = nbs[i]
+            S = psi[sub][None,:] - self.get_cost(sf[ig], pf[ig], Y[sub,0], Y[sub,1])
+            Smax[ig] = S.max(axis=1)
+        Smax = Smax.reshape(Phi.shape)
+        B = (Smax - (Phi + ld.duals[-1]))/eh
+
+        # large-scale part (axis 0: pseudo-height, axis 1: latitude, both uniform)
+        dh = abs(hg[1,0] - hg[0,0])
+        dlat = abs(lg[0,1] - lg[0,0])
+        sig_lat = np.degrees(np.sqrt(eh)/(2*pp.Omega*pp.a*np.sin(np.radians(60.))))
+        sig_h = np.sqrt(eh)/0.012
+        sig = (self.debias_scale*sig_h/dh, self.debias_scale*sig_lat/dlat)
+        mode = ('nearest', 'reflect')
+        x = np.where(ok, B, 0.)
+        m = ok.astype(float)
+        gf = lambda f, order: gaussian_filter(f, sig, order=order, mode=mode)
+        N, D = gf(x, (0, 0)), gf(m, (0, 0))
+        N_h, D_h = gf(x, (1, 0)), gf(m, (1, 0))           # per grid index along axis 0 (pseudo-height)
+        N_l, D_l = gf(x, (0, 1)), gf(m, (0, 1))           # per grid index along axis 1 (latitude)
+        N_hh, D_hh = gf(x, (2, 0)), gf(m, (2, 0))
+        good = D > 1e-3
+        Dg = np.where(good, D, 1.)
+        Bt = np.where(good, N/Dg, 1.)
+        Q_h = (N_h*Dg - N*D_h)/Dg**2                       # d Bt / d index (quotient rule)
+        B_h = np.where(good, Q_h, 0.)
+        B_l = np.where(good, (N_l*Dg - N*D_l)/Dg**2, 0.)
+        B_hh = np.where(good, (N_hh*Dg - N*D_hh)/Dg**2 - 2*D_h*Q_h/Dg, 0.)
+        dPhi = eh*(Bt - 1.)
+
+        # physical derivatives (signed index spacings): h along axis 0, phi (radians) along axis 1
+        h_ax = hg[:,0]
+        dh_i = hg[1,0] - hg[0,0]
+        dphi_i = np.radians(lg[0,1] - lg[0,0])
+        Phi_h = eh*B_h/dh_i
+        Phi_hh = eh*B_hh/dh_i**2
+        dPhi_dphi = eh*B_l/dphi_i
+        # p = p00 exp(-h/H), Pi = cp (p/p00)^kappa: dth = -(dPhi/dp)/Pi'(p) = (H p00^kappa/(kappa cp)) p^-kappa Phi_h
+        kappa, cp, p00 = pp.kappa, pp.cp, pp.p00
+        C = H*p00**kappa/(kappa*cp)
+        dth = C*pg**(-kappa)*Phi_h
+        ddth_dp = C*(-kappa*pg**(-kappa - 1)*Phi_h - pg**(-kappa)*Phi_hh*H/pg)
+        cos = np.sqrt(1 - sg**2)
+        dPhi_ds = dPhi_dphi/cos
+        dZ2 = -(pp.a**2*cos**4/sg)*dPhi_ds
+
+        Z2 = Z**2 + dZ2
+        Z_min = pp.Omega*pp.a**2*(1-.5*(1+self.sp.smax**2))
+        Zn = np.sqrt(np.maximum(Z2, Z_min**2))
+        Zn = np.where(np.isnan(Z), np.nan, Zn)
+        dth_dp = -1/(g*r) + ddth_dp
+        rn = -(1/g)/dth_dp
+
+        self.B = np.where(ok, B, np.nan)
+        self.B_tilde = Bt
+        self._debias_grids = dict(dPhi=dPhi, dth=dth, dZ2=dZ2, ddth_dp=ddth_dp, h=h_ax)
+        if verbose:
+            print(f'debias: filter {sig[0]:.1f} x {sig[1]:.1f} grid points; Bt range '
+                  f'{np.nanmin(Bt[ok]):.2f}-{np.nanmax(Bt[ok]):.2f}')
+        return Phi + dPhi, Zn, th + dth, rn
+
+    def _debias_at(self, lat_idx, p):
+        '''Corrections (dPhi, dth, dZ2, ddth_dp) of _debias at latitude-grid indices and pressures.'''
+        G = self._debias_grids
+        h = -self.H*np.log(np.asarray(p)/self.pp.p00)
+        out = []
+        for key in ('dPhi', 'dth', 'dZ2', 'ddth_dp'):
+            F = G[key]
+            hs = G['h']
+            order = np.argsort(hs)
+            out.append(np.array([np.interp(hi, hs[order], F[order, j]) for j, hi in zip(lat_idx, h)]))
+        return out
 
     def get_Lag_cell_nbs(self):
         '''Given a Laguerre diagram, this returns a list of Laguerre cell neighourhoods,
@@ -185,64 +488,7 @@ class PostProcessor:
         
         return nbs_Lag
     
-    def get_neighbours_up_to_degree(self,nbs, d):
-        """
-        Finds all neighbours of degree d and lower using powers of adjacency matrix.
-
-        Parameters:
-        nbs (list of lists): Adjacency list where nbs[i] contains first-degree neighbours of i.
-        d (int): Maximum degree of separation.
-
-        Returns:
-        list of lists: nbs_d, where nbs_d[i] contains neighbours of degree <= d.
-        """
-        n = len(nbs)
-
-        coords = np.hstack([np.array([i*np.ones(len(nb)),nb]) for i, nb in enumerate(nbs)])
-        A = sparse.coo_array((np.ones(coords.shape[1],dtype=int),coords),[n,n]).tocsr()
-
-        I = sparse.eye(n,dtype=int,format='csr')
-        A_weighted = A + I
-        
-        d_count = 1
-        A_d = A_weighted
-        while d_count<d: #  could use sparse.linalg.matrix_power for this
-            d_count = d_count+1
-            A_d = A_d@A_weighted
-
-        nbs_d = []
-        for i in np.arange(n):
-            row_start = A_d.indptr[i]
-            row_end = A_d.indptr[i+1]
-            row_neighbours = A_d.indices[row_start:row_end]
-
-            nbs_d.append(row_neighbours)
-
-        return nbs_d
-    
-    
-    # # For checking against finite difference
-    # i0 = sr==sr[0]
-    # i1 = np.argsort(pr[i0])
-    # prr=pr[i0][i1]
-    # thr = th_eps[i0][i1]
-    # dth_dp_fd = np.diff(thr)/np.diff(prr)
-    # dth_dp_r = dth_dp[i0][i1]
-    
-    # smr = sm[i0][i1]
-    # dsm_dp_fd = (np.diff(smr,axis=0).T/np.diff(prr)).T
-    # dsm_dp_r = dsm_dp[i0][i1][:-1]
-    
-    # print((dsm_dp_fd[0]-dsm_dp_r[0])/dsm_dp_fd[0])
-    
-    # i0 = pr==pr[2]
-    # i1 = np.argsort(pr[i0])
-    # srr=sr[i0][i1]
-    # Zr = Z_eps[i0][i1]**2
-    # dZ_ds_fd = np.diff(Zr)/np.diff(srr)
-    # dZ_ds_r = dZ2_ds[i0][i1]
-
-    def apply_smoothing_local(self,s,p,isub=None,eps=5e-3):
+    def apply_smoothing_local(self,s,p,isub=None,eps=None):
         '''Function to apply smoothing on a given set of points (s,p) using the
         Laguerre cell neighbourhood isub to compute softmax with smoothing parameter
         eps. Returns evaluation of analytic formulas for smooth variables at (s,p).
@@ -256,11 +502,19 @@ class PostProcessor:
         The smooth zonal angular momentum and potential temperature are defined to
         satisfy gradient wind and hydrostatic balance with the smooth geopotential.
 
+        eps defaults to self.eps; the seeds are the Laguerre seeds and the ghost seeds (self._ys_ext).
         '''
+        if eps is None:
+            eps = self.eps
+
         # Extract variables and parameters from the Laguerre diagram
         ld = self.ld
-        Z = self.ld.ys[:,0]
-        th = self.ld.ys[:,1]
+        ys_all = getattr(self, '_ys_ext', None)
+        ys_all = self.ld.ys if ys_all is None else ys_all
+        psi_all = getattr(self, '_psi_ext', None)
+        psi_all = self.ld.duals[:-1] if psi_all is None else psi_all
+        Z = ys_all[:,0]
+        th = ys_all[:,1]
         Omega = self.pp.Omega
         a = self.pp.a
         kappa = self.pp.kappa
@@ -279,7 +533,7 @@ class PostProcessor:
             isub = np.arange(len(th))
             
         # Extract relevant elements from Z, theta and duals 
-        psi = ld.duals[isub]
+        psi = psi_all[isub]
         Z = Z[isub]
         th = th[isub]
         
@@ -390,43 +644,28 @@ class PostProcessor:
         return Phi_eps, Z_eps, th_eps, r_eps
 
 
-    def apply_smoothing(self,eps=5e-3,nb_threshold=1e-5,nbs=None,nb_type=None,n_nb_th_levs=None,verbose=False):
+    def apply_smoothing(self,verbose=False):
 
         ld = self.ld
         th = ld.ys[:,1]
         pp = self.pp
         res = self.res
+        eps = self.eps
         n = len(th)
 
-        # Get smoothing neighbourhoods
+        # Smoothing neighbourhoods: seeds (real and ghost) within nb_T*eps*g*H of the best score at a vertex or
+        # the centroid of each cell
         if verbose:
             print('Getting smoothing neighbourhoods')
-        if nbs is not None:
-            nb_type = 'fixed, specified'
-            nbs = n*[nbs]
-        elif nb_type == 'threshold':
-            # Threshold by the kernel values at the Laguerre cell centroids
-            nbs = self.get_smoothing_neighbourhoods(ld,threshold=nb_threshold,eps=eps)
-        elif 'Lag_cell' in nb_type:
-            # Use Laguerre cells neighbourhoods with specifed degrees of separation
-            nbs_Lag = self.get_Lag_cell_nbs()
-            nbs = [nb[nb<n] for nb in nbs_Lag]
-            nbs = self.get_neighbours_up_to_degree(nbs, float(nb_type[-1]))
-            
-            # keep only n_nb_th_levs-many theta levels either side of the given cell if specified 
-            if n_nb_th_levs is not None:
-                nbs_anisotropic = []
-                thlevs = np.unique(th)
+        from atmosphere_bgs.neighbourhoods import build_threshold_nbs
+        eh = self.eps*self.g*self.H
+        nbs, _ = build_threshold_nbs(ld, self._ys_ext, self._psi_ext, pp, eh, self._cell_centroids(), T=self.nb_T)
+        if verbose:
+            sizes = np.array([len(nb) for nb in nbs])
+            print(f'threshold neighbourhoods (T = {self.nb_T:g}): mean {sizes.mean():.0f}, max {sizes.max()} seeds')
+        # Laguerre-cell adjacency, to identify the cells on the lower boundary
+        nbs_Lag = self.get_Lag_cell_nbs()
 
-                for i, nb in enumerate(nbs):
-                    i_lev = np.where(thlevs==th[i])[0][0]
-                    thmin = thlevs[np.max([i_lev-n_nb_th_levs,0])]
-                    thmax = thlevs[np.min([i_lev+n_nb_th_levs,len(thlevs)-1])]
-                    idx = np.where((th[nb]>=thmin)*(th[nb]<=thmax))[0]
-                    nbs_anisotropic.append(nb[idx])
-                
-                nbs = nbs_anisotropic
-            
         # Get indices of Laguerre cells that are on the lower boundary (these
         # are the cells whose Laguerre cell neighbourhood contains an index bigger 
         # than the number of Laguerre cells)
@@ -489,6 +728,7 @@ class PostProcessor:
         
         # Set up matrices to store smooth fields
         Phi_eps = np.nan*np.zeros(res[0]*res[1])
+        owner = np.full(res[0]*res[1], -1)   # cell whose neighbourhood gave the value at each point
         Z_eps = np.nan*np.zeros(res[0]*res[1])
         th_eps = np.nan*np.zeros(res[0]*res[1])
         r_eps = np.nan*np.zeros(res[0]*res[1])
@@ -576,10 +816,11 @@ class PostProcessor:
                 
             # compute the softmax using only the neighbour cells
             if len(si)>0:
-                Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbs[i],eps=eps)
+                Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbs[i])
                 
                 # assign smooth values to matrices
                 Phi_eps[ig] = Phi_eps_i
+                owner[ig] = i
                 Z_eps[ig] = Z_eps_i
                 th_eps[ig] = th_eps_i
                 r_eps[ig] = r_eps_i
@@ -596,6 +837,11 @@ class PostProcessor:
         lg = np.reshape(lg,res)
         hg = np.reshape(hg,res)
         
+        # Remove the large-scale part of the smoothing bias
+        inside = np.reshape((owner == np.asarray(cell_idx)) & (owner >= 0), res)
+        Phi_eps, Z_eps, th_eps, r_eps = self._debias(Phi_eps, Z_eps, th_eps, r_eps, sg, pg, lg, hg,
+                                                     np.reshape(owner, res), inside, nbs, verbose=verbose)
+
         # Force Z_eps to decrease with latitude and th_eps to decrease with p
         i_Z = np.where(np.isnan(Z_eps))
         Z_eps[i_Z] = -np.inf
@@ -684,32 +930,30 @@ class PostProcessor:
         geopotential. At each latitude, the zero of geopotential is found by monotone
         interpolation of pressure as a function of geopotential.
 
-        If self.conserve_surface_mass, a constant (self.Phi_eps_offset) is first added to
+        A constant (self.Phi_eps_offset) is first added to
         Phi_eps so that the mean smooth surface pressure over [smin, smax] equals that of the
         Laguerre diagram, sum(areas)/(smax - smin) + pmin. The constant is kept in Phi_eps, so the
         smooth geopotential stays consistent with the surface. Z_eps, th_eps and r_eps come from
         derivatives of the geopotential and are unchanged by it.
         '''
-        self.Phi_eps_offset = 0.
-        if self.conserve_surface_mass:
-            ld = self.ld
-            smin, smax = ld.sim.smin, ld.sim.smax
-            self.p_lower_target = np.sum(ld.areas)/(smax - smin) + ld.sim.pmin
-            mismatch = lambda c: (self._mean_lower_pressure(self._zero_level_pressure(self.Phi_eps + c)[0])
-                                  - self.p_lower_target)
-            # the bias is O(eps*g*H); bracket the root, widening if needed
-            width = max(self.eps, 1e-4)*self.g*self.H
-            lo, hi = -width, width
-            for _ in range(20):
-                f_lo, f_hi = mismatch(lo), mismatch(hi)
-                if np.isfinite(f_lo) and np.isfinite(f_hi) and f_lo*f_hi <= 0:
-                    break
-                lo, hi = 2*lo, 2*hi
-            else:
-                raise RuntimeError('Could not find a geopotential offset that conserves the mass '
-                                   'below the smooth surface')
-            self.Phi_eps_offset = optimize.brentq(mismatch, lo, hi, xtol=1e-6)
-            self.Phi_eps = self.Phi_eps + self.Phi_eps_offset
+        ld = self.ld
+        smin, smax = ld.sim.smin, ld.sim.smax
+        self.p_lower_target = np.sum(ld.areas)/(smax - smin) + ld.sim.pmin
+        mismatch = lambda c: (self._mean_lower_pressure(self._zero_level_pressure(self.Phi_eps + c)[0])
+                              - self.p_lower_target)
+        # the bias is O(eps*g*H); bracket the root, widening if needed
+        width = max(self.eps, 1e-4)*self.g*self.H
+        lo, hi = -width, width
+        for _ in range(20):
+            f_lo, f_hi = mismatch(lo), mismatch(hi)
+            if np.isfinite(f_lo) and np.isfinite(f_hi) and f_lo*f_hi <= 0:
+                break
+            lo, hi = 2*lo, 2*hi
+        else:
+            raise RuntimeError('Could not find a geopotential offset that conserves the mass '
+                               'below the smooth surface')
+        self.Phi_eps_offset = optimize.brentq(mismatch, lo, hi, xtol=1e-6)
+        self.Phi_eps = self.Phi_eps + self.Phi_eps_offset
 
         p_lower_eps, surf_mask = self._zero_level_pressure(self.Phi_eps)
         self.p_lower_eps = p_lower_eps
@@ -717,7 +961,7 @@ class PostProcessor:
         
         return p_lower_eps, surf_mask
 
-    def get_smooth_lower_surface_vars(self,eps=5e-3):
+    def get_smooth_lower_surface_vars(self):
         '''
         Get smooth geopotential, zonal angular momentum and potential temperature
         on the lower boudary by evaluating smooth fields at surface pressure
@@ -755,8 +999,15 @@ class PostProcessor:
             idx0 = idx0[not_duplicate]
             si = su[idx0]
             pi = p_lower_eps[idx0]
-            Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbsi,eps=eps)
+            Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbsi)
             
+            # de-biasing corrections at the surface
+            cPhi, cth, cZ2, cdth = self._debias_at(idx0, pi)
+            Phi_eps_i = Phi_eps_i + cPhi
+            th_eps_i = th_eps_i + cth
+            Z_min = self.pp.Omega*self.pp.a**2*(1-.5*(1+self.sp.smax**2))
+            Z_eps_i = np.sqrt(np.maximum(np.asarray(Z_eps_i)**2 + cZ2, Z_min**2))
+            r_eps_i = -(1/self.g)/(-1/(self.g*np.asarray(r_eps_i)) + cdth)
             Phi_lower_eps[idx0] = Phi_eps_i - ld.duals[-1] + getattr(self, 'Phi_eps_offset', 0.)
             Z_lower_eps[idx0] = Z_eps_i
             th_lower_eps[idx0] = th_eps_i

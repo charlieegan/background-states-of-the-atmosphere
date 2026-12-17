@@ -41,6 +41,8 @@ class OTSolver:
         # if data has been interpolated onto grid then assign this to the solver
         # for use when initialising weights
         self.interpolate_onto_grid = input_data.interpolate_onto_grid
+        # seed holding the mass of the lowest levels, appended after the gridded seeds (DataLoader.polar_seed)
+        self.polar_seed = getattr(input_data, 'polar_seed', None)
         if self.interpolate_onto_grid:
             self.zam_grid = input_data.zam_grid
             self.th_grid = input_data.th_grid
@@ -106,6 +108,16 @@ class OTSolver:
         # fixed seed, so that a given input always gives the same solve
         rng = np.random.default_rng(0)
         psi = psi + .5*rng.uniform(-1,1,len(psi))*np.max(psi - np.min(psi))*initial_weights_perturbation
+        if self.polar_seed is not None:
+            # appended polar seed: the dual of the seed nearest in Z on the next level above, shifted by the enthalpy
+            # difference at p00 (as the recursion between levels above)
+            th_p, Z_p = self.polar_seed['theta'], self.polar_seed['Z']
+            yg = self.y[:len(psi)]
+            above = yg[:,1] > th_p
+            th_next = np.min(yg[above,1])
+            cand = np.where(yg[:,1] == th_next)[0]
+            j = cand[np.argmin(np.abs(yg[cand,0] - Z_p))]
+            psi = np.append(psi, psi[j] + self.c_enth(self.pp.p00, th_p) - self.c_enth(self.pp.p00, yg[j,1]))
         psi = np.append(psi,psi_ext)
         
         return psi
