@@ -193,6 +193,13 @@ void laguerre_diagram<T>::do_hs_intersect() {
           }
         } else {
           // non-vertical line segment
+          // Is the crossing (z0, z1), a point on the line of the edge, within the edge? Tested along the coordinate in
+          // which the edge is longer: the edge between two seeds with the same Z has constant z1, for which a test of
+          // z1 against its two ends fails or passes by rounding (and the ground plane at the crossing goes missing).
+          const bool along_z0 = (z0max - z0min) >= (z1max - z1min);
+          auto within = [&](const T &z0, const T &z1) {
+            return along_z0 ? (z0min <= z0 && z0 <= z0max) : (z1min <= z1 && z1 <= z1max);
+          };
           T c0 = (sqr(yj[0]) * yi[1] - sqr(yi[0]) * yj[1]) / (sqr(phys->a) * dy[1]);
           T c1 = (yi[1] * (phys->Omega * dy[0] + psii - psij) + dy[1] * (-phys->Omega * yi[0] + psitop - psii)) / dy[1];
           T c2 = sqr(phys->Omega * phys->a);
@@ -206,32 +213,32 @@ void laguerre_diagram<T>::do_hs_intersect() {
             // two intersection candidates - check and add
             q = std::sqrt(q);
             T z0 = p - q;
-            if (z0min <= z0 && z0 <= z0max) {
+            if (z0 > 0) {
               T z1 = (-sqr(phys->Omega * phys->a) / (2 * z0)
                       - sqr(yi[0]) / (2 * sqr(phys->a)) * z0
                       + phys->Omega * yi[0] + psii - psitop) / (phys->cp * yi[1]);
               // T z1 = (phys->Omega * dy[0] + psii - psij - z0 * (sqr(yi) - sqr(yj)) / (2 * phys->a)) / (phys->cp * dy[1]);
-              if (z1min <= z1 && z1 <= z1max) {
+              if (within(z0, z1)) {
                 z0s.push_back(z0);
               }
             }
             z0 = p + q;
-            if (z0min <= z0 && z0 <= z0max) {
+            if (z0 > 0) {
               T z1 = (-sqr(phys->Omega * phys->a) / (2 * z0)
                       - sqr(yi[0]) / (2 * sqr(phys->a)) * z0
                       + phys->Omega * yi[0] + psii - psitop) / (phys->cp * yi[1]);
-              if (z1min <= z1 && z1 <= z1max) {
+              if (within(z0, z1)) {
                 z0s.push_back(z0);
               }
             }
           } else if (q == 0) {
             // one intersection candidates - check and add
             T z0 = p;
-            if (z0min <= z0 && z0 <= z0max) {
+            if (z0 > 0) {
               T z1 = (-sqr(phys->Omega * phys->a) / (2 * z0)
                       - sqr(yi[0]) / (2 * sqr(phys->a)) * z0
                       + phys->Omega * yi[0] + psii - psitop) / (phys->cp * yi[1]);
-              if (z1min <= z1 && z1 <= z1max) {
+              if (within(z0, z1)) {
                 z0s.push_back(z0);
               }
             }
