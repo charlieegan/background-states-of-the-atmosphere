@@ -1,5 +1,5 @@
 from atmosphere_bgs.ot_solver import OTSolver
-from atmosphere_bgs.prepare_data import DataLoader
+from atmosphere_bgs.prepare_data import DataLoader, gaussian_latitudes
 from atmosphere_bgs.plotting import plot_lag_tess, plot_pressure_surface, get_u
 from atmosphere_bgs.post_processor import PostProcessor
 import atmosphere_bgs.data_io as data_io
@@ -16,6 +16,7 @@ from _atmosphere_bgs import LaguerreDiagram
 __all__ = [
     "OTSolver",
     "DataLoader",
+    "gaussian_latitudes",
     "plot_lag_tess",
     "plot_pressure_surface",
     "get_u",

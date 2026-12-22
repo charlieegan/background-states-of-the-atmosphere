@@ -8,8 +8,19 @@ import time
 import warnings
 
 class OTSolver:
-    def __init__(self, input_data, ot_tol=1e-4, boundary_res=10000, initial_weights=None):
+    def __init__(self, input_data, ot_tol=5e-5, boundary_res=-1, initial_weights=None, geom_frac=0.2):
         '''
+        ot_tol -        tolerance eta on the max relative mass error max_i |m_i - nu_i|/nu_i of the solution.
+                        The same error is used for the descent test and the stall detection of the long
+                        double fallback. The cell areas are computed to a per-cell relative accuracy
+                        geom_frac*eta (SimulationParameters.area_tolerance; kept in step when ot_tol is set),
+                        and the solve stops when max_i |m_i - nu_i|/nu_i + max_i delta_i/nu_i <= eta, with
+                        delta_i the bound on the area error of cell i, so that the mass error of every cell
+                        is at most eta.
+        boundary_res -  resolution of the lower (ground) boundary: negative (default) for the exact,
+                        error-controlled boundary; n > 0 approximates it by n tangent halfspaces evenly
+                        spaced in s.
+        geom_frac -     fraction of eta allowed for the error of the computed areas (default 0.2).
         initial_weights -  specified how to initialise damped Newton method
                            can be None (use defualt depending on whether data
                            has been interpolated onto a grid) or 'Voro' (use 
@@ -28,7 +39,8 @@ class OTSolver:
         self.physical_params = getattr(input_data, 'physical_params', None)
         if self.physical_params is None:
             self.physical_params = physical_params.from_pp(self.pp)
-        self.sp = _atmosphere_bgs.SimulationParameters(area_tolerance=.2*ot_tol, 
+        self.geom_frac = geom_frac
+        self.sp = _atmosphere_bgs.SimulationParameters(area_tolerance=geom_frac*ot_tol, 
                                                       line_tolerance=1e-4,
                                                       min_line_resolution=3,
                                                       boundary_res=boundary_res,
@@ -43,6 +55,8 @@ class OTSolver:
         self.interpolate_onto_grid = input_data.interpolate_onto_grid
         # seed holding the mass of the lowest levels, appended after the gridded seeds (DataLoader.polar_seed)
         self.polar_seed = getattr(input_data, 'polar_seed', None)
+        # warmest theta level that intersects the ground (DataLoader.ground_theta_max); None: no restriction
+        self.ground_theta_max = getattr(input_data, 'ground_theta_max', None)
         if self.interpolate_onto_grid:
             self.zam_grid = input_data.zam_grid
             self.th_grid = input_data.th_grid
@@ -55,11 +69,25 @@ class OTSolver:
         self.runstats = None
         self.initial_weights = initial_weights
         
-    def initialise_weights_grid(self,top_scale=1.2,initial_weights_perturbation=1e-14):
+    @property
+    def ot_tol(self):
+        return self._ot_tol
+
+    @ot_tol.setter
+    def ot_tol(self, value):
+        '''set the tolerance eta and the matching area tolerance geom_frac*eta of the geometry'''
+        self._ot_tol = value
+        self.sp.area_tolerance = self.geom_frac*value
+
+    def initialise_weights_grid(self,top_scale=1.01,initial_weights_perturbation=1e-14,column_widths='mixed'):
         '''Initialises weights for target measure with support on a rectangular grid.
         Initialisation corresponds to mass density in (Z,theta) being uniform
         between each successive pair of Z-levels and being uniform between each
         successive pair of theta levels.
+        column_widths sets the initial s-width of each Z index j (the same on every theta level):
+        'mass' -- proportional to its mass summed over all theta levels;
+        'mass_per_level' -- proportional to that sum divided by the number of theta levels with mass
+        at j, so that Z values present on only a few levels are not squeezed into slivers.
         Z values in the matrix should be constant along each row (except at 
         estimated intersection with ground) and increasing with column index.
         Theta values in matrix should be constant along each column and 
@@ -74,9 +102,27 @@ class OTSolver:
         # Compute cumulative masses
         idx = np.isnan(zam_grid)
         mass_grid[idx] = 0
-        mass_zam = np.cumsum(np.sum(mass_grid,axis=1))
         mass_th = np.cumsum(np.sum(mass_grid,axis=0))
         total_mass = np.max(mass_th)
+        col_mass = np.sum(mass_grid,axis=1)
+        if column_widths == 'mass_per_level':
+            col_mass = col_mass/np.maximum(np.sum(mass_grid > 0,axis=1),1)
+        elif column_widths == 'max_share':
+            level_mass = np.sum(mass_grid,axis=0)
+            col_mass = np.max(mass_grid/np.where(level_mass > 0, level_mass, np.inf)[None,:],axis=1)
+        elif column_widths == 'mixed':
+            level_mass = np.sum(mass_grid,axis=0)
+            share = np.max(mass_grid/np.where(level_mass > 0, level_mass, np.inf)[None,:],axis=1)
+            with np.errstate(invalid='ignore'):
+                zam_col = np.nanmean(np.where(idx, np.nan, zam_grid), axis=1)
+            big = zam_col >= self.pp.Omega*self.pp.a**2
+            if np.any(big) and np.sum(share[big]) > 0:
+                # the Z >= Omega*a**2 columns keep their total mass-based width, shared out among them
+                # in proportion to their largest share
+                col_mass = np.where(big, np.sum(col_mass[big])*share/np.sum(share[big]), col_mass)
+        elif column_widths != 'mass':
+            raise ValueError(f"column_widths must be 'mass', 'mass_per_level', 'max_share' or 'mixed', not {column_widths!r}")
+        col_frac = np.cumsum(col_mass)/np.sum(col_mass)
         
         # Initialise weights psi as a matrix with rows corresponding to Z-levels
         # and columns corresponding to Theta-level
@@ -94,22 +140,35 @@ class OTSolver:
             if k>0:
                 p = self.sp.pmin + (mass_th[k-1]/total_mass)*(self.pp.p00-self.sp.pmin)
                 psi[0,k] = psi[0,k-1] + self.c_enth(p,th_grid[0,k]) - self.c_enth(p,th_grid[0,k-1])
-            if k == K-1 and ~np.isnan(zam_grid[0,k]):
-                psi_ext = psi[0,k] - self.c_KE(self.sp.smax,zam_grid[0,k]) - self.pp.cp*th_grid[0,k]*top_scale**self.pp.kappa
             for j in np.arange(J-1):
-                s = self.sp.smax - (mass_zam[j]/total_mass)*(self.sp.smax - self.sp.smin)
+                s = self.sp.smax - col_frac[j]*(self.sp.smax - self.sp.smin)
                 psi[j+1,k] = psi[j,k] + self.c_KE(s,zam_eff[j+1,k]) - self.c_KE(s,zam_eff[j,k])
-                if k==K-1 and ~np.isnan(zam_grid[j+1,k]) and ~np.isnan(psi[j+1,k]):
-                    psi_ext = np.max([psi_ext, psi[j+1,k] - self.c_KE(s,zam_grid[j+1,k]) - self.pp.cp*th_grid[0,k]*top_scale**self.pp.kappa])
-        
+
+        # Weight of the extra cell (the region below the ground): the min over the lowest seed of each Z index
+        # (the seed on the lowest theta level with mass there) of the value that puts that seed's ground at
+        # top_scale*p00 on its poleward edge (s_max for the first Z index). Only seeds on levels that
+        # intersect the ground (theta <= ground_theta_max) are used: a Z index present only on upper levels
+        # has its lowest seed far above the ground. Every ground seed then has its ground at or below
+        # top_scale*p00, so no cell starts buried.
+        psi_ext = np.inf
+        for j in np.arange(J):
+            ks = np.where(~np.isnan(zam_grid[j]))[0]
+            if len(ks) == 0 or np.isnan(psi[j,ks[-1]]):
+                continue
+            k = ks[-1]
+            if self.ground_theta_max is not None and th_grid[0,k] > self.ground_theta_max:
+                continue
+            s = self.sp.smax if j == 0 else self.sp.smax - col_frac[j-1]*(self.sp.smax - self.sp.smin)
+            psi_ext = min(psi_ext, psi[j,k] - self.c_KE(s,zam_grid[j,k]) - self.pp.cp*th_grid[0,k]*top_scale**self.pp.kappa)
+
         # filter out weights for points with no mass or zonal angular momentum
         idx = ~np.isnan(zam_grid)
         psi = psi[idx]
         # fixed seed, so that a given input always gives the same solve
         rng = np.random.default_rng(0)
         psi = psi + .5*rng.uniform(-1,1,len(psi))*np.max(psi - np.min(psi))*initial_weights_perturbation
-        if self.polar_seed is not None:
-            # appended polar seed: the dual of the seed nearest in Z on the next level above, shifted by the enthalpy
+        if self.polar_seed is not None and self.polar_seed.get('appended', True):
+            # appended polar seed (a polar seed merged into an existing seed has its dual from the grid): the dual of the seed nearest in Z on the next level above, shifted by the enthalpy
             # difference at p00 (as the recursion between levels above)
             th_p, Z_p = self.polar_seed['theta'], self.polar_seed['Z']
             yg = self.y[:len(psi)]
@@ -135,7 +194,7 @@ class OTSolver:
         kappa = self.pp.kappa
         return cp*th*(p/p00)**kappa
     
-    def initialise_weights_Voro(self, top_scale=1.2):
+    def initialise_weights_Voro(self, top_scale=1.01):
         '''
         Given an (N,2) array of seeds y in (Z,Theta) coordinates, this function returns a weight vector phi such that 
         all cells in the dot-product-Laguerre tessellation generated by phi and the transformed seeds E 
@@ -238,9 +297,9 @@ class OTSolver:
                 max_its=1000, descent_accept_thresh=0.01,
                 min_area=1e-12, max_lost_areas=None,
                 lr_up=2.0, lr_down=0.5, lr_max=1.0, lr_min=1e-20, lr_init=1e-5,
-                initial_weights_perturbation=1e-14, top_scale=1.2,
+                initial_weights_perturbation=1e-14, top_scale=1.01,
                 long_double_fallback=True, fallback_lr=1e-10, fallback_max_err=100., fallback_patience=30,
-                empty_cell_fix='sequential'):
+                empty_cell_fix='sequential', init_column_widths='mixed'):
         """
         run the modified damped Newton solver
         
@@ -283,6 +342,8 @@ class OTSolver:
             becomes non-empty and no existing cell is lost, and the solve is deterministic.
             'random': all empty cells at once, each at a random point in the middle half of its
             own interval (LaguerreDiagram.touching_dual(randomize=True); not reproducible).
+        init_column_widths : 'mass', 'mass_per_level', 'max_share' or 'mixed' -- initial s-widths of the Z indices in the grid
+            initialisation (see initialise_weights_grid; default 'mixed').
 
         A solve that reaches max_its without converging (in long double, or with the fallback
         switched off) emits a RuntimeWarning.
@@ -306,6 +367,7 @@ class OTSolver:
                 if verbose:
                     print(f'{reason} at it {it}: restarting in long double from {label}', flush=True)
                 self.initial_weights = weights
+                double_phase = self.runstats
                 try:
                     ld_ld, psis_ld = self.get_bgs(use_long_double=True, long_double_fallback=False, **solver_args)
                     failure = None if self.runstats.get("converged") else 'did not converge'
@@ -323,14 +385,20 @@ class OTSolver:
                 self.runstats["long_double_from_it"] = from_it
                 self.runstats["double_its"] = it
                 self.runstats["fallback_reason"] = reason
+                self.runstats["double_phase"] = double_phase
                 return ld_ld, psis_ld
 
-        err_goal = self.ot_tol/2
+        err_goal = self.ot_tol
         it_below_tol = np.zeros(self.y.shape[0]) # to record iteration at which each cell's relative error first falls below the tolerance
-        
-        # define functions returning mean and max error
-        get_mean_err = lambda a0, a1 : np.mean(np.abs(a0-a1)/a0)
+
+        # max relative error of the areas a1 against the target masses a0
         get_max_err = lambda a0, a1 : np.max(np.abs(a0-a1)/a0)
+
+        def stop_err(ld):
+            '''error tested against err_goal: the max relative error of the computed areas plus the max relative
+            bound on their area errors, so that the mass error of every cell is at most err_goal'''
+            g = np.max(np.asarray(ld.areaerrs)/self.tmn)
+            return get_max_err(self.tmn, ld.areas) + g, g
         
         # maximum number of areas to allow to be lost in an accepted step
         if max_lost_areas is None:
@@ -341,7 +409,7 @@ class OTSolver:
         # initialise weights
         if self.initial_weights is None:
             if self.interpolate_onto_grid:
-                psi = self.initialise_weights_grid(top_scale=top_scale,initial_weights_perturbation=initial_weights_perturbation)
+                psi = self.initialise_weights_grid(top_scale=top_scale,initial_weights_perturbation=initial_weights_perturbation,column_widths=init_column_widths)
             else:
                 psi = self.initialise_weights_Voro(top_scale=top_scale)
         elif type(self.initial_weights) == str:
@@ -356,6 +424,8 @@ class OTSolver:
             LD = _atmosphere_bgs.LaguerreDiagram_float64
 
         self.runstats = {"na" : [],  "lr" : [], "maxerr" : [], "l2err" : [], "meanerr" : [], "good" : [], "bad" : [], "tries" : [],
+                         "empty" : [], "stoperr" : [], "geomerr" : [],
+                         "err_goal" : err_goal,
                          "long_double_from_it" : 0 if use_long_double else None, "converged" : None,
                          "empty_cells_fixed" : []}
         if empty_cell_fix not in ('sequential', 'random'):
@@ -453,11 +523,11 @@ class OTSolver:
                 #         = (1 - lr) * areas + lr * tmn
                 # => ||areas' - tmn||_1 ~= (1 - lr) ||areas - tmn||_1
                 if self.sp.negative_area_scaling <= 0:
-                    err = get_mean_err(self.tmn[good_areas],ld.areas[good_areas])
-                    err2 = get_mean_err(self.tmn[good_areas2],ld2.areas[good_areas2])
+                    err = get_max_err(self.tmn[good_areas],ld.areas[good_areas])
+                    err2 = get_max_err(self.tmn[good_areas2],ld2.areas[good_areas2])
                 else:
-                    err = get_mean_err(self.tmn,ld.areas)
-                    err2 = get_mean_err(self.tmn,ld2.areas)
+                    err = get_max_err(self.tmn,ld.areas)
+                    err2 = get_max_err(self.tmn,ld2.areas)
                     
                 descent_good = err2 < (1 - descent_accept_thresh * min(0.1, lr)) * err
 
@@ -490,6 +560,7 @@ class OTSolver:
                     lr *= lr_down
                     continue
 
+            n_empty = int(np.sum(~good_areas))     # cells left empty by the accepted step (before the fix)
             if self.sp.negative_area_scaling <= 0 and not np.all(good_areas):
                 good_areas_prev = good_areas
                 if verbose:
@@ -526,12 +597,15 @@ class OTSolver:
             self.runstats["good"] += [np.sum(good_areas)]
             self.runstats["bad"] += [good_areas.shape[0] - self.runstats["good"][-1]]
             self.runstats["tries"] += [cnt_tries]
+            self.runstats["empty"] += [n_empty]
+            max_err, geom_err = stop_err(ld)
+            self.runstats["stoperr"] += [max_err]
+            self.runstats["geomerr"] += [geom_err]
 
             if verbose:
                 print(f'it={it}, lr={lr:.2e}, good_areas={self.runstats["good"][-1]}/{good_areas.shape[0]}, meanerr={self.runstats["meanerr"][-1]:.6e}, l2err = {self.runstats["l2err"][-1]:.6e}, max_err={self.runstats["maxerr"][-1]:.6e}', flush=True)
             
-            max_err = get_max_err(self.tmn,ld.areas)
-            if max_err < err_goal:
+            if max_err <= err_goal:
                 self.runstats["converged"] = True
                 break
 
@@ -550,8 +624,8 @@ class OTSolver:
             self.runstats["converged"] = False
             if long_double_fallback and not use_long_double:
                 return restart_in_long_double(f'max_its={max_its} reached', it)
-            warnings.warn(f'OT solver did not converge in {max_its} iterations: max relative area error '
-                          f'{get_max_err(self.tmn,ld.areas):.2e}, goal {err_goal:.2e}', RuntimeWarning)
+            warnings.warn(f'OT solver did not converge in {max_its} iterations: max relative area error (+ area error bound) '
+                          f'{stop_err(ld)[0]:.2e}, goal {err_goal:.2e}', RuntimeWarning)
 
         t11 = time.time()
         if verbose:

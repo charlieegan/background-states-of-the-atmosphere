@@ -177,6 +177,7 @@ private:
   void do_hs_intersect();
 
   /*! Extract the diagram topology and geometry, areas and differentials from halfspace intersection */
+  void refine_vertices(); //!< recompute vertices in a cancellation-free form (see SimulationParameters.refine_vertices)
   void extract_diagram();
 
 };

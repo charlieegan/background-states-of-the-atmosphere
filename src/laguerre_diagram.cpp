@@ -213,6 +213,15 @@ void laguerre_diagram<T>::do_hs_intersect() {
             // two intersection candidates - check and add
             q = std::sqrt(q);
             T z0 = p - q;
+            T z0b = p + q;
+            if (sim.refine_vertices) {
+              // numerically stable roots: the root of larger magnitude from p + sign(p) sqrt(q), the other from
+              // the product of the roots c2/c0 (p -+ sqrt(q) cancels catastrophically for the smaller root)
+              T r1 = p + (p >= 0 ? q : -q);
+              T r2 = (c2 / c0) / r1;
+              z0 = std::min(r1, r2);
+              z0b = std::max(r1, r2);
+            }
             if (z0 > 0) {
               T z1 = (-sqr(phys->Omega * phys->a) / (2 * z0)
                       - sqr(yi[0]) / (2 * sqr(phys->a)) * z0
@@ -222,7 +231,7 @@ void laguerre_diagram<T>::do_hs_intersect() {
                 z0s.push_back(z0);
               }
             }
-            z0 = p + q;
+            z0 = z0b;
             if (z0 > 0) {
               T z1 = (-sqr(phys->Omega * phys->a) / (2 * z0)
                       - sqr(yi[0]) / (2 * sqr(phys->a)) * z0
@@ -276,6 +285,113 @@ void laguerre_diagram<T>::do_hs_intersect() {
 }
 
 template <typename T>
+void laguerre_diagram<T>::refine_vertices() {
+  // Recompute each diagram vertex from its three planes without the cancellation in the halfspace intersection.
+  //
+  // The vertices from the halfspace intersection are only accurate to about 1e-9 in z0 = 1/(1-s^2) (determinant
+  // formula plus cyclic projections with tolerance 1e-9). Near the equator (z0 = 1 + s^2 + ..., s ~ 1e-3) this
+  // moves vertices by ~1e-6 in s, and cells whose neighbouring planes are nearly parallel (Z close to Omega a^2)
+  // get relative area errors of up to ~5e-4 in double precision. Here every vertex whose planes are seed or
+  // ground planes (and at most one s or p box face) is recomputed from the differences of its planes, which
+  // eliminate the height coordinate, written in zeta = z0 - 1 and, for two seeds i, j,
+  //   (E0_i - E0_j) = (Z_i - Z_j)(Z_i + Z_j)/(2a^2),
+  //   Omega (Z_i - Z_j) - (E0_i - E0_j) = -(d_i - d_j)(d_i + d_j)/(2a^2),  d = Z - Omega a^2,
+  // so that no large terms cancel. Only verts (the double copy used for edges, areas and the Jacobian) is changed;
+  // the halfspace intersection mesh is left as it is. Switch off with SimulationParameters.refine_vertices = 0.
+  const T a2 = (T)phys->a * (T)phys->a;
+  const T R = (T)phys->Omega * a2;                          // Omega a^2
+  const T zeta_box[2] = {(T)sqr(sim.spmin(0)) / (1 - (T)sqr(sim.spmin(0))),  // z0 - 1 on the s box faces
+                         (T)sqr(sim.spmax(0)) / (1 - (T)sqr(sim.spmax(0)))};
+  const T z1_box[2] = {(T)std::pow((T)sim.spmin(1) / (T)phys->p00, (T)phys->kappa),
+                       (T)std::pow((T)sim.spmax(1) / (T)phys->p00, (T)phys->kappa)};
+
+  // difference equation alpha*zeta + beta*z1 + gamma = 0 between two planes u, v with unit height coefficient
+  auto diff_eq = [&](int u, int v, T &alpha, T &beta, T &gamma) {
+    if (u >= 6 && u < n + 6 && v >= 6 && v < n + 6) {
+      const T Zu = (T)ys(u - 6, 0), Zv = (T)ys(v - 6, 0);
+      const T du = Zu - R, dv = Zv - R;
+      alpha = -(Zu - Zv) * (Zu + Zv) / (2 * a2);
+      beta = -(T)phys->cp * ((T)ys(u - 6, 1) - (T)ys(v - 6, 1));
+      gamma = (duals(u - 6) - duals(v - 6)) - (du - dv) * (du + dv) / (2 * a2);
+    } else {
+      const auto &A = hs.mesh.pvert[u];
+      const auto &B = hs.mesh.pvert[v];
+      alpha = A(0) - B(0);
+      beta = A(1) - B(1);
+      gamma = (A(3) - B(3)) + alpha;
+    }
+  };
+
+  for (int di = 0; di < (int)verts.rows(); di++) {
+    if (!hs.mesh.dvert.contains_idx(di) || hs.mesh.dadj[di].size() != 3)
+      continue;
+
+    // the three planes meeting at this vertex
+    int pl[3], cnt = 0;
+    for (const auto &e : hs.mesh.dadj[di]) {
+      for (int q : {e.pi, e.pj}) {
+        bool seen = false;
+        for (int k = 0; k < cnt; k++) seen = seen || pl[k] == q;
+        if (!seen && cnt < 3) pl[cnt++] = q;
+      }
+    }
+    if (cnt != 3)
+      continue;
+
+    int hplanes[3], nh = 0, zeta_face = -1, z1_face = -1, other = 0;
+    for (int k = 0; k < 3; k++) {
+      const int q = pl[k];
+      if (q >= 6) hplanes[nh++] = q;          // seed or ground plane (height coefficient 1)
+      else if (q == 2) zeta_face = 0;         // s = smin
+      else if (q == 3) zeta_face = 1;         // s = smax
+      else if (q == 1) z1_face = 0;           // p = pmin
+      else if (q == 4) z1_face = 1;           // p = pmax
+      else other++;                           // height box faces: leave the vertex as it is
+    }
+    if (other)
+      continue;
+
+    T zeta, z1;
+    const T z0_old = hs.mesh.dvert[di](0) / hs.mesh.dvert[di](3);
+    const T z1_old = hs.mesh.dvert[di](1) / hs.mesh.dvert[di](3);
+    if (nh == 3) {
+      T a1, b1, c1, a2_, b2, c2;
+      diff_eq(hplanes[0], hplanes[1], a1, b1, c1);
+      diff_eq(hplanes[0], hplanes[2], a2_, b2, c2);
+      const T det = a1 * b2 - a2_ * b1;
+      if (!(std::abs(det) > 1e-12 * (std::abs(a1 * b2) + std::abs(a2_ * b1))))
+        continue;
+      zeta = (-c1 * b2 + c2 * b1) / det;
+      z1 = (-a1 * c2 + a2_ * c1) / det;
+    } else if (nh == 2 && zeta_face >= 0) {
+      T al, be, ga;
+      diff_eq(hplanes[0], hplanes[1], al, be, ga);
+      zeta = zeta_box[zeta_face];
+      if (!(std::abs(be) > 0))
+        continue;
+      z1 = -(al * zeta + ga) / be;
+    } else if (nh == 2 && z1_face >= 0) {
+      T al, be, ga;
+      diff_eq(hplanes[0], hplanes[1], al, be, ga);
+      z1 = z1_box[z1_face];
+      if (!(std::abs(al) > 0))
+        continue;
+      zeta = -(be * z1 + ga) / al;
+    } else {
+      continue;
+    }
+
+    // accept only a small correction (the halfspace intersection fixes the topology)
+    const T z0_new = 1 + zeta;
+    if (!(std::abs(z0_new - z0_old) <= 1e-6 * std::max((T)1, std::abs(z0_old)) &&
+          std::abs(z1 - z1_old) <= 1e-6 * std::max((T)1, std::abs(z1_old))))
+      continue;
+    verts(di, 0) = (double)z0_new;
+    verts(di, 1) = (double)z1;
+  }
+}
+
+template <typename T>
 void laguerre_diagram<T>::extract_diagram() {
 #ifdef PROFILING
   time->start_section(idx_time_extract_vertices);
@@ -286,6 +402,9 @@ void laguerre_diagram<T>::extract_diagram() {
   dfacets.resize(hs.mesh.dvert.capacity());
   for (int i = 0; i < (int)verts.rows(); i++)
     verts.row(i) = (hs.mesh.dvert[i].head(2) / hs.mesh.dvert[i](3)).template cast<double>();
+
+  if (sim.refine_vertices)
+    refine_vertices();
 
 #ifdef PROFILING
   time->start_section(idx_time_extract_edges);
@@ -464,6 +583,11 @@ void laguerre_diagram<T>::extract_diagram() {
           } else if (hlen < 1e-100) {
             // if dc is very close to constant, just approximate it as constant
             e.dif += xlen / dc.norm();
+          } else if (sim.robust_jacobian && hlen < 1e-6 * std::max(dc.norm(), dcp.norm())) {
+            // dc nearly constant along the segment: the closed form below takes the log of a ratio within
+            // ~hlen/|dc| of 1 and divides by hlen, which loses all accuracy when hlen/|dc| approaches the rounding
+            // level (e.g. on straight level boundaries). Use the trapezoidal value (error O((hlen/|dc|)^2)).
+            e.dif += 0.5 * xlen * (1 / dc.norm() + 1 / dcp.norm());
           } else {
             // otherwise solve the line integral
             e.dif += s * (xlen / hlen) * std::log((dc.norm() * hlen + s * i2) / (dcp.norm() * hlen + s * i1));

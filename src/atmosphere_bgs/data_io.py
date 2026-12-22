@@ -235,6 +235,10 @@ def save_bgs_to_netCDF(data_dict,experiment_type=None,file_path=None):
                 )
     }
     
+    if data_dict.get("ld_boundary_res") is not None:
+        data_vars_dict["ld_boundary_res"] = (("ld_p00_index",), np.asarray(data_dict["ld_boundary_res"]).reshape(1),
+                                             {"description": "OTSolver boundary_res of the solve (negative: exact lower boundary)"})
+
     if data_dict.get("ld_ertel_potential_vorticity") is not None:
         data_vars_dict["ld_ertel_potential_vorticity"] = (
                                                             ("ld_seed_index",),
@@ -315,6 +319,7 @@ def get_mlm_data_dict(mlm):
     data_dict['ld_plims'] = np.array([mlm.sp.pmin,mlm.sp.pmax]) # limits for generating Laguerre tessellation
     data_dict['ld_pbounds'] = np.array([mlm.pmin,mlm.pmax]) # bounds for defining grid
     data_dict['ld_p00'] = np.array([mlm.pp.p00])
+    data_dict['ld_boundary_res'] = np.array([mlm.sp.boundary_res])
     data_dict['physical_params'] = dict(mlm.physical_params) # saved as global attributes
     
     ## Seeds and weights for Laguerre diagram
@@ -451,6 +456,9 @@ def reconstruct_laguerre_diagram(filepath):
     # Overwrite domain boundary parameters
     sp.smin, sp.smax = ds['ld_slims'].values
     sp.pmin, sp.pmax = ds['ld_plims'].values
+    # resolution of the lower boundary the solution was computed with; files without it were solved with the
+    # OTSolver default of the time, 10000 tangent halfspaces
+    sp.boundary_res = int(ds['ld_boundary_res'].values[0]) if 'ld_boundary_res' in ds else 10000
     
     # Create a new instance of the LaguerreDiagram class
     y = np.vstack([ds['ld_zonal_angular_momentum'],ds['ld_potential_temperature']]).T
@@ -547,6 +555,7 @@ def save_rasterized_sdot_bgs_to_netCDF(input_path,experiment_type=None,output_pa
         'ld_slims' : np.array([ld.sim.smin,ld.sim.smax]),
         'ld_plims' : np.array([ld.sim.pmin,ld.sim.pmax]),
         'ld_p00' : np.array([ld.phys.p00]),
+        'ld_boundary_res' : np.array([ld.sim.boundary_res]),
         'physical_params' : _physical_params.from_pp(ld.phys, stored)
         }
     

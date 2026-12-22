@@ -8,8 +8,13 @@ from atmosphere_bgs import physical_params as _physical_params
 
 class DataLoader:
     
-    def __init__(self,path=None,ds_integrals=None,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None,merge_top_ratio=100.,physical_params=None,low_level_cap_lat=89.):
+    def __init__(self,path=None,ds_integrals=None,pmin=None,p00=None,load_all=True,interpolate_onto_grid=True,skip=0,split_param=None,mode=None,merge_top_ratio=100.,physical_params=None,low_level_cap_lat=89.,node_latitudes=None):
         '''
+        node_latitudes - latitudes (degrees, NH) whose sines are the interpolation nodes in s, i.e. the cell edges
+              of the Z rows (only with interpolate_onto_grid). None uses the latitudes of the integrals. The
+              pzon of the integrals stays on their own latitudes. Mass is conserved for any node set: the cells
+              on each level run from its outermost contour to the pole. E.g. the N128 Gaussian latitudes,
+              gaussian_latitudes(128).
         low_level_cap_lat - latitude (degrees) of the polar cap used to treat the lowest theta levels. A level
               whose area above the lower boundary is smaller than the cap poleward of low_level_cap_lat, and
               every level below it, is removed and its mass put in a new seed at the polar Z on the lowest
@@ -147,12 +152,12 @@ class DataLoader:
         
         # get target measure
         self.get_target_measure(interpolate_onto_grid=interpolate_onto_grid,skip=skip,split_param=split_param,merge_top_ratio=merge_top_ratio,
-                                low_level_cap_lat=low_level_cap_lat)
+                                low_level_cap_lat=low_level_cap_lat,node_latitudes=node_latitudes)
         
         # record whether or not interpolation has been used
         self.interpolate_onto_grid = interpolate_onto_grid
             
-    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None,merge_top_ratio=100.,low_level_cap_lat=89.):
+    def get_target_measure(self,interpolate_onto_grid=True,skip=0,split_param=None,merge_top_ratio=100.,low_level_cap_lat=89.,node_latitudes=None):
         
         '''Function that defines target measure to be used in the OT problem. 
         
@@ -176,11 +181,9 @@ class DataLoader:
         equator of the same mass as this cap.
         
         Data is typically truncated at some theta level. Masses are added above
-        the data to represent the missing data, one for each column of data (each
-        Z value), placed one level spacing above the highest theta level with mass
-        in that column: in an extra column above the top theta level where the top
-        level has mass, otherwise on the theta level above the column's highest
-        level with mass (see get_top_seeds). The input data contains the zonal average
+        the data to represent the missing data, on one extra theta level one level spacing
+        above the top theta level: one for each cell of the top level, at the same Z
+        (see get_top_seeds). The input data contains the zonal average
         pressure on the top theta level from the 3-d state as a function of latitude.
         This is used is used to approximate the mass above the top theta level
         and between sucessive grid points in s.
@@ -200,8 +203,10 @@ class DataLoader:
         than the polar cap poleward of low_level_cap_lat, (1 - sin(low_level_cap_lat))/2 of the sphere, and
         so is every level below it. Their mass is put in one new seed on the lowest kept theta level, at the
         smallest Z of the data seeds (the polar row), appended after the gridded seeds, so that this level
-        owns the pole. smax is then set by that Z. The seed is described in polar_seed (index, theta, Z,
-        mass, and the removed levels); the OT solver initialises its dual from the seed at the same Z on the
+        owns the pole; if the lowest kept level already has a seed there (its cells reach the polar row), the
+        mass is added to that seed instead (polar_seed['appended'] False). smax is then set by that Z. The seed
+        is described in polar_seed (index, theta, Z, mass, the removed levels, appended); for an appended seed the OT solver initialises
+        its dual from the seed at the same Z on the
         level above. Only with interpolate_onto_grid.
 
         If mass is not interpolated then point masses are defined directly from
@@ -249,6 +254,16 @@ class DataLoader:
         lait2pv = self.data_dict['lait2pv']     # previously 'FACTOR TO CONVERT FROM LAIT TO ERTEL PV'
         bscirc = self.data_dict['bscirc']       # previously 'CIRCULATION INTEGRALS IN PV-THETA COORDINATES'
         bsmass = self.data_dict['bsmass']       # previously 'MASS INTEGRALS IN PV-THETA COORDINATES'
+
+        # warmest isentropic level that intersects the ground (its area above the ground, psarea, is less
+        # than that of the levels that cover the whole domain); used by OTSolver to decide which seeds can
+        # form the ground at initialisation. None if psarea is not in the data.
+        self.ground_theta_max = None
+        if 'psarea' in self.data_dict:
+            psarea = np.ravel(self.data_dict['psarea'])
+            th_all = np.ravel(thlev)
+            if psarea.shape == th_all.shape and np.any(psarea < np.nanmax(psarea)):
+                self.ground_theta_max = float(np.max(th_all[psarea < np.nanmax(psarea)]))
         
         # get physical and simulation parameters
         pp = self.pp
@@ -423,9 +438,13 @@ class DataLoader:
             spseudo = np.sqrt(1-(bscirc/bscirc_max))
             
             ## Define interpolation nodes to be sine of the given latitudes in ascending order
-            snodes = np.flip(np.sin(np.deg2rad(latitudes)))
+            snodes = np.sort(np.sin(np.deg2rad(latitudes if node_latitudes is None else np.asarray(node_latitudes, float))))
             if skip>0:
                 snodes = snodes[::skip]
+            # Only interior nodes: s = 1 is appended below as the pole edge of every level (a node there would
+            # give an empty cell at Z = 0, and smax = 1), and the cells start at each level's outermost contour,
+            # so a node at or below the equator is never used.
+            snodes = snodes[(snodes > 0) & (snodes < 1)]
                 
             ## set up matrices to store angmom and mass with one extra level for theta above the data
             nnodes = len(snodes)+1
@@ -556,17 +575,27 @@ class DataLoader:
             q_grid[top_grid] = np.nan # no PV above the data
             q = q_grid[idx]
 
-            # New polar seed holding the mass of the removed lowest levels (appended after the gridded seeds)
+            # Polar seed holding the mass of the removed lowest levels: a new seed appended after the gridded seeds,
+            # or, if the lowest kept level reaches the polar row (it then has a seed at exactly (z_polar, th_polar),
+            # e.g. when that level's cells reach the pole), that seed with the mass added, so that no two seeds
+            # coincide (which would make the Newton system singular)
             if merged_mass > 0:
                 m_polar = merged_mass*g/(eartharea/2)*(smax - smin)
                 th_polar = thlev[-1]
-                q_col = q_grid[~np.isnan(q_grid[:,-1]), -1]
-                y = np.vstack([y, [[z_polar, th_polar]]])
-                tmn = np.append(tmn, m_polar)
-                is_top = np.append(is_top, False)
-                q = np.append(q, np.max(q_col) if len(q_col) else np.nan)
-                self.polar_seed = dict(index=len(tmn) - 1, theta=float(th_polar), Z=float(z_polar),
-                                       mass=float(m_polar), merged_levels=merged_levels)
+                same = np.where((y[:,0] == z_polar) & (y[:,1] == th_polar))[0]
+                if len(same):
+                    i_polar = int(same[0])
+                    tmn[i_polar] += m_polar
+                    mass_grid[(zam_grid == z_polar) & (th_grid == th_polar)] += m_polar
+                else:
+                    q_col = q_grid[~np.isnan(q_grid[:,-1]), -1]
+                    y = np.vstack([y, [[z_polar, th_polar]]])
+                    tmn = np.append(tmn, m_polar)
+                    is_top = np.append(is_top, False)
+                    q = np.append(q, np.max(q_col) if len(q_col) else np.nan)
+                    i_polar = len(tmn) - 1
+                self.polar_seed = dict(index=i_polar, theta=float(th_polar), Z=float(z_polar),
+                                       mass=float(m_polar), merged_levels=merged_levels, appended=not len(same))
 
             # Assign variables to the class
             self.zam_grid = zam_grid
@@ -605,48 +634,48 @@ class DataLoader:
         zam_scale - zonal angular momentum of a cell at s = 0, i.e. Z = zam_scale*(1-s**2)
 
         All top seeds are on a single theta level, the extra top column (theta =
-        thlev[0] + (thlev[0]-thlev[1])), one per row with data. For each row i with data, let k
-        be the highest theta level with mass in that row. The top seed's cell in s is the row's
-        cell on level k, clipped so that the cells of successive rows are contiguous and do not
-        overlap; together they cover s from the equator (s = 0) to the pole: the most equatorward
-        top cell is extended down to s = 0, since no data cell may reach the equator (where
-        every theta level has equatorial easterlies, the circulation enclosed by the whole
-        hemisphere is below the planetary value and the cells in pseudo-s stop short of s = 0;
-        the air above the data over that strip would otherwise be lost). Its mass is
-        the area between the zonal-mean pressure on the top theta surface (pzon) and pmin over
-        that cell (trapezium rule), and its zonal angular momentum is taken at the cell midpoint.
-        For rows where k is the top level this reproduces the top level's own cells.
+        thlev[0] + (thlev[0]-thlev[1])), and take their cells in s, and so their zonal angular
+        momenta, from the top data level (thlev[0]) only: one top seed per cell of the top level,
+        in the same row, with the same s-interval and Z = zam_scale*(1 - s_mid**2) at the cell
+        midpoint, i.e. the Z of the top-level seed below it. No other theta level is used.
+
+        The mass of a top seed is the area between the zonal-mean pressure on the top theta surface
+        (pzon, a function of latitude, linear in s between the data latitudes) and pmin over its cell,
+        integrated exactly, with the cell edges
+        taken as sines of latitude in the top level's own pseudo-s,
+            s~ = (1 - C/C_top)**(1/2) = (1 - (1 - s**2)/(1 - s_out**2))**(1/2),
+        where C is the circulation enclosed by the edge, C_top the circulation of the whole
+        hemisphere on the top level, s the pseudo-s of the grid (normalised by the largest
+        circulation of all levels, so the top level's cells only run from its outermost contour,
+        s_out = s0[0] > 0, to the pole) and s~ runs from 0 at the outermost contour to 1 at the
+        pole. The top seeds thus cover the hemisphere and hold all the mass above the data.
 
         Returns row indices, column indices (into mass_grid), zonal angular momenta and masses.
         '''
-        has_mass = ~np.isnan(mass_grid[:,1:])
-
         # zonal average pressure on the top theta surface, ascending in s
         ptop = np.flip(self.data_dict['pzon'])   # previously 'BACKGROUND PRESSURE ON TOP BOUNDARY'
         sgrid = np.flip(np.sin(np.deg2rad(self.data_dict['latitude'])))  # previously 'LATITUDES ON GAUSSIAN GRID'
 
-        rows, cols, s_hi, s_lo = [], [], [], []
-        edge = 1.0 # upper edge in s of the next top cell, starting from the pole
-        for i in range(mass_grid.shape[0]):
-            if not has_mass[i].any():
-                continue
-            k = int(np.argmax(has_mass[i])) # highest theta level (thlev descending) with mass in row i
-            snodes_k = snodes_by_level[k]
-            nk = len(snodes_k) - 1
-            lo = min(snodes_k[nk-1-i], edge)
-            if edge - lo <= 0:
-                continue
-            col = 0 # the extra top column (single theta level above the data)
-            rows.append(i); cols.append(col); s_hi.append(edge); s_lo.append(lo)
-            edge = lo
-
-        rows, cols, s_hi, s_lo = (np.array(x) for x in (rows, cols, s_hi, s_lo))
-        if len(s_lo) > 0:
-            s_lo[-1] = 0. # the most equatorward top cell reaches the equator
-        p_hi = np.interp(s_hi,sgrid,ptop)
-        p_lo = np.interp(s_lo,sgrid,ptop)
-        mass_top = (s_hi - s_lo)*((p_hi - self.pmin) + (p_lo - self.pmin))/2
-        zam_top = zam_scale*(1 - (.5*(s_hi + s_lo))**2)
+        # the cells of the top data level: row r is [s0[n0-1-r], s0[n0-r]]
+        s0 = snodes_by_level[0]
+        n0 = len(s0) - 1
+        rows = np.where(~np.isnan(mass_grid[:n0, 1]))[0]
+        s_hi = s0[n0 - rows]
+        s_lo = s0[n0 - 1 - rows]
+        zam_top = zam_scale*(1 - (.5*(s_hi + s_lo))**2)    # the top level's own Z (same formula and nodes)
+        cols = np.zeros(len(rows), dtype=int)               # the extra top column
+        # cell edges in the top level's own pseudo-s (0 at its outermost contour, 1 at the pole)
+        own = lambda x: np.sqrt(np.clip(1 - (1 - x**2)/(1 - s0[0]**2), 0., 1.))
+        t_hi, t_lo = own(s_hi), own(s_lo)
+        # exact integral of the piecewise-linear pzon - pmin (linear in s between the data latitudes, constant
+        # beyond them), so that the top seeds hold exactly the mass above the data
+        knots = np.unique(np.concatenate([[0., 1.], np.clip(sgrid, 0., 1.)]))
+        pk = np.interp(knots, sgrid, ptop) - self.pmin
+        Fk = np.concatenate([[0.], np.cumsum(np.diff(knots)*(pk[1:] + pk[:-1])/2)])
+        def F(x):
+            j = np.clip(np.searchsorted(knots, x, side='right') - 1, 0, len(knots) - 2)
+            return Fk[j] + (x - knots[j])*(pk[j] + np.interp(x, knots, pk))/2
+        mass_top = F(t_hi) - F(t_lo)
 
         keep = mass_top > 0
         return rows[keep], cols[keep].astype(int), zam_top[keep], mass_top[keep]
@@ -851,3 +880,10 @@ class DataLoader:
 
         except StopIteration:
             print(f"WARNING: could not find block {title}")
+
+
+def gaussian_latitudes(n):
+    '''The n latitudes (degrees, descending) of the NH half of a Gaussian grid with 2n latitudes, e.g. n = 128 (N128,
+    as in the TRADV diagnostics): the arcsines of the Gauss-Legendre roots.'''
+    x, _ = np.polynomial.legendre.leggauss(2*n)
+    return np.degrees(np.arcsin(x[x > 0]))[::-1]
