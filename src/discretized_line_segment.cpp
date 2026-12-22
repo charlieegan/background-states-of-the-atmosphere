@@ -14,7 +14,7 @@ DLS::discretized_line_segment(const Eigen::Ref<const DLS::Vector2> &zeta_s,
                               const T &curve) :
   start(zeta_s), end(zeta_e), direction((zeta_e - zeta_s).normalized()), curve(curve),
   phys(phys), 
-  max_resolution(sim.max_line_resolution), aspect(sim.spmax(1) - sim.spmin(1), sim.spmax(0) - sim.spmin(0)),
+  max_resolution(sim.max_line_resolution), aspect(std::min((T)sim.spmax(1), (T)phys->p00) - sim.spmin(1), sim.spmax(0) - sim.spmin(0)),
   lams(sim.min_line_resolution), x(sim.min_line_resolution, 2),
   errb(0), area(0) {
 

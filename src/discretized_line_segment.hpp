@@ -21,7 +21,7 @@ public:
 
   std::shared_ptr<physical_parameters> phys; //!< physical parameters defining the coordinate transform
   int max_resolution; //!< maximal resolution (number of points) for the approximation
-  Vector2 aspect; //!< coordinate stretch to apply before norm for even spacing (to correct for aspect ratio far off 1)
+  Vector2 aspect; //!< coordinate stretch to apply before norm for even spacing (to correct for aspect ratio far off 1): (p range, s range), with the p range capped at p00 since pmax is a far bound below the ground
   
   // the coordinate lists are all on the same discretizaion
   VectorX lams; //!< positions in [0,1] at which discretization points are

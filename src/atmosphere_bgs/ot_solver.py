@@ -8,7 +8,8 @@ import time
 import warnings
 
 class OTSolver:
-    def __init__(self, input_data, ot_tol=5e-5, boundary_res=-1, initial_weights=None, geom_frac=0.2):
+    def __init__(self, input_data, ot_tol=5e-5, boundary_res=-1, initial_weights=None, geom_frac=0.2,
+                 pmax=None):
         '''
         ot_tol -        tolerance eta on the max relative mass error max_i |m_i - nu_i|/nu_i of the solution.
                         The same error is used for the descent test and the stall detection of the long
@@ -26,6 +27,10 @@ class OTSolver:
                            has been interpolated onto a grid) or 'Voro' (use 
                            translation and rescaling corresponding to Voronoi
                            tessellation).
+        pmax -          pressure [Pa] of the lower edge of the domain in which the Laguerre diagram is computed
+                        (the cell below the ground is cut off there). None (default): set in get_bgs from the
+                        initial diagram, twice the largest pressure on the ground boundary of the genuine cells
+                        (OTSolver.choose_pmax).
         '''
         
         # assign point masses and locations to solver
@@ -48,7 +53,8 @@ class OTSolver:
                                                       smin=input_data.smin,
                                                       smax=input_data.smax,
                                                       pmin=input_data.pmin,
-                                                      pmax=self.pp.p00 * 1e6)
+                                                      pmax=10*self.pp.p00 if pmax is None else pmax)
+        self.pmax_auto = pmax is None
         
         # if data has been interpolated onto grid then assign this to the solver
         # for use when initialising weights
@@ -181,6 +187,42 @@ class OTSolver:
         
         return psi
     
+    def _ground_p_max(self, ld):
+        '''Largest pressure on the edges between genuine cells and the cell below the ground, and whether a genuine
+        cell has an edge on the p = pmax face of the box (plane indices: 0-5 box, 6..n+5 seeds, >= n+6 ground).'''
+        n = ld.n
+        p_ground, touches = -np.inf, False
+        for e in ld.edglist:
+            a, b = sorted((e.pi, e.pj))
+            if 6 <= a < n + 6 and b >= n + 6:
+                p_ground = max(p_ground, float(np.max(np.asarray(e.ls.x)[:,1])))
+            elif a == 4 and 6 <= b < n + 6:
+                touches = True
+        return p_ground, touches
+
+    def choose_pmax(self, psi, factor=2.):
+        '''Set self.sp.pmax to factor times the largest pressure at which a genuine cell meets the cell below the
+        ground in the diagram for the weights psi. The probe diagram starts with pmax = 10*p00 and doubles it
+        until no genuine cell reaches it.'''
+        sp = _atmosphere_bgs.SimulationParameters()
+        for k in ('area_tolerance', 'boundary_res', 'line_tolerance', 'max_line_resolution', 'max_refine_steps',
+                  'min_line_resolution', 'negative_area_scaling', 'pmin', 'refine_vertices', 'robust_jacobian',
+                  'smax', 'smin'):
+            setattr(sp, k, getattr(self.sp, k))
+        sp.pmax = 10*self.pp.p00
+        for _ in range(20):
+            ld = _atmosphere_bgs.LaguerreDiagram_float64(self.y, np.asarray(psi, dtype=np.float64), self.pp, sp)
+            p_ground, touches = self._ground_p_max(ld)
+            if not touches:
+                break
+            sp.pmax *= 2
+        else:
+            raise RuntimeError(f'initial diagram reaches below p = {sp.pmax:.3e} Pa')
+        if not np.isfinite(p_ground):
+            raise RuntimeError('initial diagram has no genuine cell on the ground')
+        self.sp.pmax = factor*p_ground
+        return self.sp.pmax
+
     def c_KE(self,s,zam):
         '''Pointwise kinetic energy as function of s=sin(lat) and zonal angular momentum'''
         a = self.pp.a
@@ -427,7 +469,7 @@ class OTSolver:
                          "empty" : [], "stoperr" : [], "geomerr" : [],
                          "err_goal" : err_goal,
                          "long_double_from_it" : 0 if use_long_double else None, "converged" : None,
-                         "empty_cells_fixed" : []}
+                         "empty_cells_fixed" : [], "pmax" : None, "touches_pmax" : None}
         if empty_cell_fix not in ('sequential', 'random'):
             raise ValueError(f"empty_cell_fix must be 'sequential' or 'random', not {empty_cell_fix!r}")
         self.timer = _atmosphere_bgs.Timer([])
@@ -435,6 +477,8 @@ class OTSolver:
         if verbose:
             print(f'initial duals calculated', flush=True)
         
+        if self.pmax_auto:
+            self.choose_pmax(psi)
         ld = LD(self.y, psi, self.pp, self.sp)
         self.ld = ld
         
@@ -630,6 +674,13 @@ class OTSolver:
         t11 = time.time()
         if verbose:
             print(f"finished in {t11 - t00:.2f}s", flush=True)
+
+        # a genuine cell reaching the bottom of the box would be clipped there
+        self.runstats["pmax"] = self.sp.pmax
+        self.runstats["touches_pmax"] = self._ground_p_max(ld)[1]
+        if self.runstats["touches_pmax"]:
+            warnings.warn(f'a genuine cell reaches the bottom of the domain, p = pmax = {self.sp.pmax:.3e} Pa, and is '
+                          'clipped there: re-solve with a larger pmax', RuntimeWarning)
 
         self.timer += ld.time
         self.timer += ld.hs.time

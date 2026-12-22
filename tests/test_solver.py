@@ -103,9 +103,7 @@ def test_area_error_bounds_hold(solved, precise):
     '''|A - A_precise| <= delta + delta_precise for every cell (both are within their bounds of the exact area)'''
     A, d = np.asarray(solved.ld.areas), np.asarray(solved.ld.areaerrs)
     Ap, dp = np.asarray(precise.areas), np.asarray(precise.areaerrs)
-    # the recomputed areas are much more accurate than the solve's (not necessarily PRECISE_AREA_TOL everywhere: on a
-    # few nearly vertical boundary edges position rounding limits the refinement; their bounds stay conservative)
-    assert np.max(dp/Ap) <= 0.2*solved.sp.area_tolerance
+    assert np.max(dp/Ap) <= PRECISE_AREA_TOL*(1 + 1e-6)
     assert np.all(np.abs(A - Ap) <= (d + dp)*(1 + 1e-6) + 1e-12*np.max(Ap))
 
 
