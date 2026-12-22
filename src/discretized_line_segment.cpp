@@ -127,35 +127,47 @@ void DLS::refine(int newlen) {
     x.row(i) = get_x(lam);
     t.row(i) = get_t(lam);
   }
-  // calculate s, area and errb for new points
+  // calculate s, area and errb for new points.
+  //
+  // Sub-segment x0 = x(i-1) -> x1 = x(i), chord b = x1 - x0, tangents t0, t1 (along increasing lam). The tangent lines
+  // meet at s = x0 + l t0 = x1 - m t1. The curvature of a diagram edge never changes sign, so the arc lies between
+  // the chord and the tangents, in the triangle (x0, s, x1) of signed area E = cross(b, s - x0)/2: the area between arc
+  // and chord is between 0 and E (same sign). The area integral (int y dx, the trapezoid term along the chord) is
+  // corrected by E/2 with error bound |E|/2. (Green: an arc to the left of b, E > 0, raises int y dx above the chord's.)
+  // In floating point the computed tangents can be parallel (c == 0) or meet behind an end point (l <= 0 or m <= 0)
+  // when the arc is straight to rounding. Such a sub-segment gets no correction and the bound |B| (d0 + d1)/2, d_k the
+  // distance of the far end of the chord from the tangent line at x_k, in coordinates scaled by aspect (zero for a
+  // straight segment), instead of a triangle from a clamped intersection, which can be too small.
+  std::vector<T> E(newlen - 1), flagged_errb(newlen - 1);
+  std::vector<int> ok(newlen - 1);
   for (int i = 1; i < newlen; ++i) {
-      // calculate intersection point
-      // TODO: find a more numerically stable way to calculate this
-      T c = t.row(i).cross(t.row(i-1));
-      T u = std::abs(t.row(i).dot(x.row(i) - x.row(i-1)) / t.row(i).dot(t.row(i)));
-      T l = (c == 0) ? (T)0.5 * u : std::clamp(t.row(i).cross(x.row(i) - x.row(i-1)) / c, (T)0, u);
+      Vector2 b = (x.row(i) - x.row(i-1)).transpose();
+      Vector2 t0 = t.row(i-1).transpose(), t1 = t.row(i).transpose();
+      T c = t1.cross(t0);                              // = -cross(t0, t1)
+      T u = std::abs(t1.dot(b) / t1.dot(t1));
+      T l_raw = (c == 0) ? (T)0 : t1.cross(b) / c;      // l t0 + m t1 = b
+      T m_raw = (c == 0) ? (T)0 : -t0.cross(b) / c;
+      bool good = c != 0 && l_raw > 0 && m_raw > 0 && std::isfinite(l_raw) && std::isfinite(m_raw);
+      T l = good ? l_raw : ((c == 0) ? (T)0.5 * u : std::clamp(l_raw, (T)0, u));
       s.row(i-1) = x.row(i-1) + l * t.row(i-1);
 
-      // auto b = x.row(i) - x.row(i-1);
-      // T tan1 = t.row(i-1).cross(b) / t.row(i-1).dot(b);
-      // T tan2 = -t.row(i).cross(b) / t.row(i).dot(b);
-      // T e2 = 0.5 * b.dot(b) * std::abs(tan1 * tan2 / (tan1 + tan2));
+      E[i-1] = good ? (T)0.5 * b.cross((s.row(i-1) - x.row(i-1)).transpose()) : (T)0;
+      ok[i-1] = good;
 
-      // area of tangent / point triangle
-      T e = 0.5 * std::abs((x.row(i) - x.row(i-1)).cross(s.row(i-1) - x.row(i-1)));
-
-      // if (std::abs(std::copysign(e2, e) - e) > 1e-9)
-      //   py::print(FORMAT("e = {}, e2 = {}, tan1 = {}, tan2 = {}, x^2 = {}", e, e2, tan1, tan2, b.dot(b)));
-      
-      // calculate area
-      area += 0.5 * ((x(i,0) - x(i-1,0)) * (x(i,1) + x(i-1,1))) + 0.5 * e * std::copysign(e, x(i,0) - x(i-1,0));
-      
-      // area += 0.25 * ((x(i,0) - x(i-1,0)) * (x(i,1) + x(i-1,1))
-      //                 + (s(i-1,0) - x(i-1,0)) * (s(i-1,1) + x(i-1,1))
-      //                 + (x(i,0) - s(i-1,0)) * (x(i,1) + s(i-1,1)));
-      
-      // calculate error bound
-      errb += 0.5 * e;
+      Vector2 B = b.array() * aspect.array(), T0 = t0.array() * aspect.array(), T1 = t1.array() * aspect.array();
+      T d0 = (T0.norm() > 0) ? std::abs(B.cross(T0)) / T0.norm() : B.norm();
+      T d1 = (T1.norm() > 0) ? std::abs(B.cross(T1)) / T1.norm() : B.norm();
+      flagged_errb[i-1] = (T)0.5 * B.norm() * (d0 + d1) / (aspect(0) * aspect(1));
+  }
+  for (int k = 0; k < newlen - 1; ++k) {
+      int i = k + 1;
+      area += 0.5 * ((x(i,0) - x(i-1,0)) * (x(i,1) + x(i-1,1)));
+      if (ok[k]) {
+        area += 0.5 * E[k];
+        errb += 0.5 * std::abs(E[k]);
+      } else {
+        errb += std::max(flagged_errb[k], (T)0.5 * std::abs(E[k]));
+      }
   }
 
   //py::print(FORMAT("res {}, area {}, errb {}", newlen, area, errb));

@@ -11,7 +11,7 @@ struct simulation_parameters
   int boundary_res; //!< number of cells to divide top cell into (i.e. resolution of top boundary); set negative for automatic / error controlled boundary
   double area_tolerance; //!< relative area error to try to reach with discretization
   int max_refine_steps; //!< maximal number of times to refine to try to reach error
-  double line_tolerance; //!< relative area error to try to reach for every single discretized line
+  double line_tolerance; //!< area error bound (absolute, in s-p units) to try to reach for every single discretized line
   int min_line_resolution; //!< minimal number of points to use per line (as long as the length is > 0)
   int max_line_resolution; //!< maximal number of points to use per line (unless it is manually overridden)
   double negative_area_scaling; //!< EXPERIMENTAL - factor to use for negative areas (set <= 0 to not allow negative areas)
@@ -26,7 +26,7 @@ struct simulation_parameters
    * \param boundary_res number of cells to divide top cell into (i.e. resolution of top boundary); set negative for automatic / error controlled boundary
    * \param area_tolerance relative area error to try to reach with discretization
    * \param max_refine_steps maximal number of times to refine to try to reach error
-   * \param line_tolerance relative area error to try to reach for every single discretized line
+   * \param line_tolerance area error bound (absolute, in s-p units) to try to reach for every single discretized line
    * \param min_line_resolution minimal number of points to use per line (as long as the length is > 0)
    * \param max_line_resolution maximal number of points to use per line (unless it is manually overridden)
    * \param negative_area_scaling EXPERIMENTAL - factor to use for negative areas (set <= 0 to not allow negative areas)
