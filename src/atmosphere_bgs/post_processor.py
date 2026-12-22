@@ -413,7 +413,7 @@ class PostProcessor:
         sig_h = np.sqrt(eh)/0.012
         sig = (self.debias_scale*sig_h/dh, self.debias_scale*sig_lat/dlat)
         mode = ('nearest', 'reflect')
-        x = np.where(ok, B, 0.)
+        x = np.where(ok, B, 0.).astype(float)          # float64: B is float128 after a long double solve
         m = ok.astype(float)
         gf = lambda f, order: gaussian_filter(f, sig, order=order, mode=mode)
         N, D = gf(x, (0, 0)), gf(m, (0, 0))
