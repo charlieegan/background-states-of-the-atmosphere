@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -392,11 +394,15 @@ class PostProcessor:
         ok = inside & np.isfinite(Phi)
         Smax = np.full(Phi.size, np.nan)
         okf, of_, sf, pf = ok.ravel(), owner.ravel(), sg.ravel(), pg.ravel()
-        for i in np.unique(of_[okf]):
-            ig = np.where(okf & (of_ == i))[0]
-            sub = nbs[i]
-            S = psi[sub][None,:] - self.get_cost(sf[ig], pf[ig], Y[sub,0], Y[sub,1])
-            Smax[ig] = S.max(axis=1)
+        Smax_grid = getattr(self, '_Smax_grid', None)
+        if Smax_grid is not None and Smax_grid.size == Smax.size:   # from apply_smoothing: same points, neighbourhoods
+            Smax[okf] = Smax_grid[okf]
+        else:
+            for i in np.unique(of_[okf]):
+                ig = np.where(okf & (of_ == i))[0]
+                sub = nbs[i]
+                S = psi[sub][None,:] - self.get_cost(sf[ig], pf[ig], Y[sub,0], Y[sub,1])
+                Smax[ig] = S.max(axis=1)
         Smax = Smax.reshape(Phi.shape)
         B = (Smax - (Phi + ld.duals[-1]))/eh
 
@@ -640,8 +646,81 @@ class PostProcessor:
         
         if len(r_eps)==1:
             return Phi_eps[0], Z_eps[0], th_eps[0], r_eps[0]
-        
+
         return Phi_eps, Z_eps, th_eps, r_eps
+
+    def _smooth_points(self, s, p, cells, nbs, eps=None, max_pairs=4_000_000):
+        '''apply_smoothing_local for many points at once: point k uses the neighbourhood nbs[cells[k]].
+
+        The same formulas, evaluated over flat (point, seed) pairs, with the sums over each point's seeds as segmented
+        sums (np.add.reduceat), in chunks of at most about max_pairs pairs. Returns (Phi_eps, Z_eps, th_eps, r_eps, S_max),
+        S_max being the largest seed score psi_j - c(x, y_j) over the neighbourhood (used by _debias).'''
+        if eps is None:
+            eps = self.eps
+        Ys, psi_all = self._ys_ext, self._psi_ext
+        Zs, ths = Ys[:, 0], Ys[:, 1]
+        Omega, a, kappa, cp, p00 = self.pp.Omega, self.pp.a, self.pp.kappa, self.pp.cp, self.pp.p00
+        g, H = self.g, self.H
+        Z_min = Omega*a**2*(1-.5*(1+self.sp.smax**2))
+
+        s, p, cells = np.asarray(s), np.asarray(p), np.asarray(cells)
+        lens = np.array([len(nb) for nb in nbs], dtype=np.int64)
+        nb_ptr = np.r_[0, np.cumsum(lens)]
+        nb_flat = np.concatenate(nbs)
+        order = np.argsort(cells, kind='stable')
+        L = lens[cells[order]]
+        cum = np.cumsum(L)
+        dtype = np.result_type(psi_all, Ys, s, p, float)
+        out = [np.full(len(s), np.nan, dtype=dtype) for _ in range(5)]
+
+        # chunk boundaries (in points, sorted by cell): at most about max_pairs pairs each, at least one point
+        bounds = [0]
+        while bounds[-1] < len(order):
+            k0 = bounds[-1]
+            base = cum[k0 - 1] if k0 > 0 else 0
+            bounds.append(max(k0 + 1, int(np.searchsorted(cum, base + max_pairs, side='right'))))
+        for k0, k1 in zip(bounds[:-1], bounds[1:]):
+            pts = order[k0:k1]
+            Lc = L[k0:k1]
+            seg = np.r_[0, np.cumsum(Lc)[:-1]]
+            npair = int(Lc.sum())
+            ptp = np.repeat(np.arange(len(pts)), Lc)                          # point of each pair
+            seed = nb_flat[np.repeat(nb_ptr[cells[pts]] - seg, Lc) + np.arange(npair)]
+            R = lambda v: np.add.reduceat(v, seg)
+
+            sr, pr = s[pts], p[pts]
+            cosines = np.sqrt(1-sr**2)
+            cos_q = cosines[ptp]
+            Zj, thj = Zs[seed], ths[seed]
+            costs = .5*(Zj/a/cos_q - Omega*a*cos_q)**2 + cp*thj*((pr/p00)**kappa)[ptp]   # get_cost
+            S = psi_all[seed] - costs
+            S_max = np.maximum.reduceat(S, seg)
+            ker = S/eps/g/H
+            e = np.exp(ker - np.maximum.reduceat(ker, seg)[ptp])                   # softmax
+            sm = e/R(e)[ptp]
+
+            ksm = ker*sm
+            K1 = R(ksm)
+            Phi_eps = eps*g*H*K1
+            dk_dp = (-(1/eps/g/H)*(kappa*cp/p00**kappa)*pr**(kappa-1))[ptp]*thj
+            D1 = R(dk_dp*sm)
+            dsm_dp = dk_dp*sm - sm*D1[ptp]
+            fth0 = R(sm*thj)
+            fth1 = 1-K1
+            th_eps = fth0*fth1 + R(sm*ker*thj)
+            dth_dp = fth1*R(dsm_dp*thj) - fth0*(D1 + R(ker*dsm_dp)) + R(dsm_dp*ker*thj) + R(sm*dk_dp*thj)
+            r_eps = -(1/g)/dth_dp
+
+            Z2 = Zj**2
+            Zp2 = (Omega**2*a**4*(1-sr**2)**2)[ptp]
+            fZ0 = R(sm*Z2)
+            fZ2 = R(sm*Zp2)
+            Z2_eps = fZ0 + R(ksm*Z2) - R(ksm*Zp2) + K1*(fZ2 - fZ0)
+            Z_eps = np.maximum(np.sqrt(Z2_eps), Z_min)
+
+            for arr, val in zip(out, (Phi_eps, Z_eps, th_eps, r_eps, S_max)):
+                arr[pts] = val
+        return tuple(out)
 
 
     def apply_smoothing(self,verbose=False):
@@ -718,7 +797,9 @@ class PostProcessor:
         sg = np.ravel(sg)
         pg = np.ravel(pg)
         
-        transform = lambda x : [s2lat(x[0]), p2h(x[1])]
+        # called once per vertex from C++: scalar math, as s2lat/p2h (numpy on scalars is ~10x slower)
+        H_, p00_, r2d = self.H, pp.p00, 180.0/math.pi
+        transform = lambda x : [math.asin(x[0])*r2d, -H_*math.log(x[1]/p00_)]
         rast = ld.get_rasterizer(transform)
         pts = np.vstack([np.ravel(lg),np.ravel(hg)]).T
         cell_idx = rast.indices(pts)
@@ -745,19 +826,29 @@ class PostProcessor:
         # Set up list for recording Laguerre cell index as a function of latitude
         # on the lower surface
         s_lower = []
-            
-        for i in i_genuine: # exclude fictitious cells
-                
+
+        # grid points grouped by cell (stable: ascending within each cell, as np.where(cell_idx == i))
+        cell_idx = np.asarray(cell_idx)
+        by_cell = np.argsort(cell_idx, kind='stable')
+        g_lo = np.searchsorted(cell_idx[by_cell], i_genuine, side='left')
+        g_hi = np.searchsorted(cell_idx[by_cell], i_genuine, side='right')
+        is_lower = np.zeros(n, dtype=bool)
+        is_lower[i_lower] = True
+
+        # Each grid point takes its smooth values from the neighbourhood of the last cell that claims it (owner); the
+        # values are computed afterwards for all points at once (_smooth_points)
+        for i, k0, k1 in zip(i_genuine, g_lo, g_hi): # exclude fictitious cells
+
             # Get the points that are in the ith cell
-            ig = np.where(cell_idx==i)[0]
+            ig = by_cell[k0:k1]
             si = sg[ig]
             pi = pg[ig]
-            
+
             # If a cell on the lower boundary, extend p to pmax on each selected s-level.
             # This is so that the smooth fields are defined beyond the surface pressure
             # that is given by the Laguerre cells and then a smooth surface pressure
             # can be defined by finding the 0-level set of the smooth geopotential
-            if i in i_lower:
+            if is_lower[i]:
                 su = np.unique(si)
                 igextra = np.ones(0,dtype=np.int64)
                 poly = ld.get_poly(i)
@@ -814,17 +905,17 @@ class PostProcessor:
                     # on the lower surface 
                     s_lower.append([np.unique(si),i,nbs[i]])
                 
-            # compute the softmax using only the neighbour cells
+            # the softmax over the neighbour cells is computed below
             if len(si)>0:
-                Phi_eps_i, Z_eps_i, th_eps_i, r_eps_i = self.apply_smoothing_local(si,pi,isub=nbs[i])
-                
-                # assign smooth values to matrices
-                Phi_eps[ig] = Phi_eps_i
                 owner[ig] = i
-                Z_eps[ig] = Z_eps_i
-                th_eps[ig] = th_eps_i
-                r_eps[ig] = r_eps_i
-                
+
+        has = np.flatnonzero(owner >= 0)
+        Phi_h, Z_h, th_h, r_h, Smax_h = self._smooth_points(sg[has], pg[has], owner[has], nbs)
+        Phi_eps[has], Z_eps[has], th_eps[has], r_eps[has] = Phi_h, Z_h, th_h, r_h
+        Smax = np.full(res[0]*res[1], np.nan)
+        Smax[has] = Smax_h
+        self._Smax_grid = Smax       # S_max over each point's neighbourhood, for _debias
+
         # reshape the smoothed fields and translate geopotential
         Phi_eps = np.reshape(Phi_eps,res) - ld.duals[-1]
         Z_eps = np.reshape(Z_eps,res)

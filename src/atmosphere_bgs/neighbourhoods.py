@@ -46,14 +46,30 @@ def cell_test_points(ld, cells, centroids):
     return np.vstack(pts), starts
 
 
-def build_threshold_nbs(ld, Yx, psix, pp, eh, centroids, cells=None, T=10., n_box=(120, 120), coarse=6, n_ref=8):
+def _with_cell(idx, c):
+    '''Sorted unique int64 idx with c added (as np.union1d(idx, [c]); idx is already sorted and unique).'''
+    idx = np.asarray(idx, dtype=np.int64)
+    k = np.searchsorted(idx, c)
+    if k < len(idx) and idx[k] == c:
+        return idx
+    return np.insert(idx, k, c)
+
+
+def build_threshold_nbs(ld, Yx, psix, pp, eh, centroids, cells=None, T=10., n_box=None, coarse=6, n_ref=8,
+                        cells_per_box=5):
     '''Threshold neighbourhoods of `cells` (default: all real cells) among all seeds Yx (real + ghosts, real first).
 
     Returns a list (one per entry of `cells`) of int arrays of seed indices into Yx, each sorted and containing
-    the cell itself, and the per-cell minimum deficits (in units of eh) of the stored seeds.'''
+    the cell itself, and the per-cell minimum deficits (in units of eh) of the stored seeds.
+    n_box - (n_s, n_logp) fine boxes; None: about cells_per_box cells per box. Only the speed depends on the boxes
+    (the pruning is exact): small boxes give tight bounds and few candidates but more per-box overhead;
+    4-6 cells per box was fastest for ERA-Interim (11k cells) and LC1 (32k).'''
     n_real = len(np.asarray(ld.ys))
     cells = np.arange(n_real) if cells is None else np.asarray(cells)
     ncell = len(cells)
+    if n_box is None:
+        nb = max(1, int(round(np.sqrt(ncell/cells_per_box))))
+        n_box = (nb, nb)
     F = seed_features(np.asarray(Yx, float), np.asarray(psix, float), pp)
     cs, cp_ = centroids[cells, 0], np.log(centroids[cells, 1])
     es = np.quantile(cs, np.linspace(0, 1, n_box[0] + 1)); ep = np.quantile(cp_, np.linspace(0, 1, n_box[1] + 1))
@@ -100,5 +116,5 @@ def build_threshold_nbs(ld, Yx, psix, pp, eh, centroids, cells=None, T=10., n_bo
                 keep = negd[r] > -thr
                 idx_of[order[c0 + r]] = cand[keep]
                 d_of[order[c0 + r]] = (-negd[r, keep]/eh).astype(np.float32)
-    nbs = [np.union1d(idx_of[m], [cells[m]]).astype(np.int64) for m in range(ncell)]
+    nbs = [_with_cell(idx_of[m], cells[m]) for m in range(ncell)]
     return nbs, d_of
